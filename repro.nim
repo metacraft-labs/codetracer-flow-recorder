@@ -23,12 +23,28 @@
 ##
 ## Flow/Cadence: test corpus is pre-compiled Cadence artefacts.
 
+import std/os
 import repro_project_dsl
 import repro_dsl_stdlib/foreign_env
 import "../codetracer-trace-format-nim/build_writer_artifacts"
 
 package codetracer_flow_recorder:
   defaultToolProvisioning (when defined(windows): tarball else: path)
+
+  # CI clones these siblings beside the checkout (.github/sibling-repos and
+  # the `siblings:` list in cross-repo-tests.yml), and the clone actions
+  # resolve each one from the committed lock, so the lock must pin them.
+  # No build edge declares them with `uses:`: they are pinned, not used.
+  # nim-stew and nim-results are the trace-format Nim package's nimble
+  # `requires`; the ct-print edge below compiles from these checkouts.
+  pinned:
+    "codetracer"
+    "codetracer-trace-format"
+    "codetracer-trace-format-nim"
+    "codetracer-vscode-extension"
+    "nix-blockchain-development"
+    "nim-stew"
+    "nim-results"
 
   uses:
     # Rust toolchain — declared by version so the tarball-direct
@@ -145,68 +161,80 @@ package codetracer_flow_recorder:
     # §M4 — the whole-binary edge becomes a fan-out point without
     # changing this recipe.
 
-    let testsBuild = cargo.test(
-      locked = true,
-      noRun = true,
-      actionId = "codetracer-flow-recorder.cargo-test-build",
-      extraInputs = @[
-        "Cargo.toml", "Cargo.lock",
-        "src", "build.rs", "go-helper", "tests", "test-programs",
-        "../codetracer-trace-format/codetracer_ctfs"
-      ],
-      extraOutputs = @["target/debug/deps"])
+    # Reprobuild runs every `build:` body once more while the provider
+    # starts, with no request and so no project root
+    # (`activeProviderProjectRoot()` is empty). Only a real invocation
+    # registers this package's graph: the startup pass's registrations are
+    # reset before it. The decoder's dependency directories are absolute paths
+    # under the project root, and `buildCtPrint` refuses any other, so in the
+    # startup pass the decoder and the test edges are not constructed.
+    # `providerStartupBodyActive()` says which pass this is.
+    if not providerStartupBodyActive():
+      let testsBuild = cargo.test(
+        locked = true,
+        noRun = true,
+        actionId = "codetracer-flow-recorder.cargo-test-build",
+        extraInputs = @[
+          "Cargo.toml", "Cargo.lock",
+          "src", "build.rs", "go-helper", "tests", "test-programs",
+          "../codetracer-trace-format/codetracer_ctfs"
+        ],
+        extraOutputs = @["target/debug/deps"])
 
-    # The decoder (ctPrint) and the bash CLI-convention verification are
-    # POSIX-only per the `uses:` guard above — Windows's path-mode tool
-    # provisioning has no coreutils/bash on PATH to resolve them with.
-    #
-    # The decoder edge runs after the test build: that build's
-    # ``codetracer_trace_writer_nim`` ``build.rs`` is what installs the
-    # sibling's nimble ``requires`` (``results``, ``stew``) into the nimble
-    # path ``buildCtPrint``'s compile resolves them from (its doc comment
-    # asks a recorder to pass that edge here). Unordered, the two edges race
-    # and the compile fails with "cannot open file: results" on a host whose
-    # nimble store is empty.
-    when not defined(windows):
-      const nimRoot = "../codetracer-trace-format-nim"
-      let decoderBuild = buildCtPrint(nimRoot, after = @[testsBuild.action])
-      let decoderBinary = ctPrintPath(nimRoot)
+      # The decoder (ctPrint) and the bash CLI-convention verification are
+      # POSIX-only per the `uses:` guard above — Windows's path-mode tool
+      # provisioning has no coreutils/bash on PATH to resolve them with.
+      #
+      # ct-print imports the trace-format Nim package's nimble `requires`
+      # (`stew`, `results`). They are compiled from the pinned sibling
+      # checkouts named here and from nowhere else: `buildCtPrint` passes
+      # `--noNimblePath` with these directories, and Reprobuild compiles Nim on
+      # a scratch HOME, so the user's `~/.nimble` (which the cargo build's
+      # `build.rs` populates) is never visible to this edge.
+      when not defined(windows):
+        const nimRoot = "../codetracer-trace-format-nim"
+        const nimDependencyRoots = ["../nim-stew", "../nim-results"]
+        var nimDependencyDirs: seq[string] = @[]
+        for dependencyRoot in nimDependencyRoots:
+          nimDependencyDirs.add(normalizedPath(activeProviderProjectRoot() / dependencyRoot))
+        let decoderBuild = buildCtPrint(nimRoot, nimDependencyDirs = nimDependencyDirs)
+        let decoderBinary = ctPrintPath(nimRoot)
 
-    let testsRun = cargo.test(
-      locked = true,
-      actionId = "codetracer-flow-recorder.cargo-test-run",
-      after = (when not defined(windows): @[testsBuild.action, decoderBuild]
-               else: @[testsBuild.action]),
-      extraInputs = (when not defined(windows):
-        @["Cargo.toml", "Cargo.lock",
-          "src", "tests", "test-programs", "go-helper", "build.rs",
-          "target/debug/deps", decoderBinary,
-          "../codetracer-trace-format/codetracer_ctfs"]
-        else:
-        @["Cargo.toml", "Cargo.lock",
-          "src", "tests", "test-programs", "go-helper", "build.rs",
-          "target/debug/deps",
-          "../codetracer-trace-format/codetracer_ctfs"]))
+      let testsRun = cargo.test(
+        locked = true,
+        actionId = "codetracer-flow-recorder.cargo-test-run",
+        after = (when not defined(windows): @[testsBuild.action, decoderBuild]
+                 else: @[testsBuild.action]),
+        extraInputs = (when not defined(windows):
+          @["Cargo.toml", "Cargo.lock",
+            "src", "tests", "test-programs", "go-helper", "build.rs",
+            "target/debug/deps", decoderBinary,
+            "../codetracer-trace-format/codetracer_ctfs"]
+          else:
+          @["Cargo.toml", "Cargo.lock",
+            "src", "tests", "test-programs", "go-helper", "build.rs",
+            "target/debug/deps",
+            "../codetracer-trace-format/codetracer_ctfs"]))
 
-    var testActions = @[recorderBuild, testsBuild.action, testsRun.action]
+      var testActions = @[recorderBuild, testsBuild.action, testsRun.action]
 
-    when not defined(windows):
-      # A real full verification interpreter boundary, never an opaque builder.
-      let cliVerify = shell(
-        command = "bash tests/verify-cli-convention-no-silent-skip.sh",
-        actionId = "codetracer-flow-recorder.verify-cli-convention",
-        after = @[testsRun.action],
-        extraInputs = @["tests/verify-cli-convention-no-silent-skip.sh",
-                        "Cargo.toml", "Cargo.lock", "src", "build.rs", "go-helper"],
-        cacheable = false)
-      testActions.add(cliVerify)
-      appendRegisteredActionToolIdentityRefs(cliVerify.id, ["sh", "bash", "dirname", "grep"])
+      when not defined(windows):
+        # A real full verification interpreter boundary, never an opaque builder.
+        let cliVerify = shell(
+          command = "bash tests/verify-cli-convention-no-silent-skip.sh",
+          actionId = "codetracer-flow-recorder.verify-cli-convention",
+          after = @[testsRun.action],
+          extraInputs = @["tests/verify-cli-convention-no-silent-skip.sh",
+                          "Cargo.toml", "Cargo.lock", "src", "build.rs", "go-helper"],
+          cacheable = false)
+        testActions.add(cliVerify)
+        appendRegisteredActionToolIdentityRefs(cliVerify.id, ["sh", "bash", "dirname", "grep"])
 
-    for action in testActions:
-      appendRegisteredActionToolIdentityRefs(action.id,
-        ["cargo", "rustc", "nim", "nimble", "git", "go", "capnp", "zstd"])
-      when defined(linux):
-        appendRegisteredActionToolIdentityRefs(action.id, ["gcc", "pkg-config", "openssl"])
-      elif defined(macosx):
-        appendRegisteredActionToolIdentityRefs(action.id, ["clang", "pkg-config", "openssl"])
-    discard collect("test", testActions)
+      for action in testActions:
+        appendRegisteredActionToolIdentityRefs(action.id,
+          ["cargo", "rustc", "nim", "nimble", "git", "go", "capnp", "zstd"])
+        when defined(linux):
+          appendRegisteredActionToolIdentityRefs(action.id, ["gcc", "pkg-config", "openssl"])
+        elif defined(macosx):
+          appendRegisteredActionToolIdentityRefs(action.id, ["clang", "pkg-config", "openssl"])
+      discard collect("test", testActions)

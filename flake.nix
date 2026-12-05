@@ -54,7 +54,37 @@
             # runs, and a mismatched clippy can refuse to load at all.
             pkgs.rustfmt
             pkgs.clippy
+
+            # The Justfile's own runtime, so CI calls recipes by name
+            # (`dev-exec just lint`, `dev-exec just check-cargo-lock`,
+            # `dev-exec just replay-smoke`) instead of spelling their commands
+            # out, and so the shell does not depend on the host providing them:
+            # `just` runs the recipes; python3 runs `verify-package` and
+            # `bump-version`; ruby syntax-checks the Homebrew formula in
+            # `verify-packaging-sources`, which fails rather than skips without
+            # it; jq reads the verdict in `replay-smoke`.
+            pkgs.just
+            pkgs.python3
+            pkgs.ruby
+            pkgs.jq
           ];
+
+          # A prefix holding both zstd.h and libzstd, for reprobuild's path
+          # mode. That mode resolves programs from PATH, and a library has
+          # no program there, so reprobuild reads the prefix of the C
+          # library `zstd-dev` (declared in repro.nim) from this variable and
+          # checks include/zstd.h and lib/libzstd* under it. nixpkgs splits
+          # zstd into a `dev` output (the header) and an `out` output (the
+          # library), so the prefix joins the two. It is the same nixpkgs
+          # zstd as the one above, so the header matches the library this
+          # shell's compiler links.
+          ZSTD_DEV_PREFIX = pkgs.symlinkJoin {
+            name = "zstd-dev-prefix";
+            paths = [
+              pkgs.zstd.dev
+              pkgs.zstd.out
+            ];
+          };
 
           # `cargo <subcommand>` looks for `cargo-<subcommand>` in
           # `$CARGO_HOME/bin` BEFORE it searches PATH. On any machine with
