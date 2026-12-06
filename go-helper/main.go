@@ -32,9 +32,9 @@ import (
 
 // TraceEvent represents a single NDJSON trace line.
 type TraceEvent struct {
-	Type        string     `json:"type"`
-	File        string     `json:"file,omitempty"`
-	Line        int        `json:"line,omitempty"`
+	Type string `json:"type"`
+	File string `json:"file,omitempty"`
+	Line int    `json:"line,omitempty"`
 	// Column is the 1-based source column the step landed on, copied
 	// from the Cadence AST `Position.Column` value (which is itself
 	// 1-based in the Cadence runtime).  Emitted on every `step`
@@ -73,16 +73,20 @@ type functionInfo struct {
 }
 
 // parseFunctionSignature extracts the function name and formal parameter names
-// from a single-line Cadence declaration such as `pub fun add(x: Int, y: Int)`.
+// from a single-line Cadence declaration such as `pub fun add(x: Int, y: Int)`
+// or `init(balance: UInt64)`.
 // It intentionally ignores parameter type syntax after `:` because values and
 // resolved Cadence types are recovered from the live interpreter activation.
 func parseFunctionSignature(trimmed string) (string, []string) {
-	idx := strings.Index(trimmed, "fun ")
-	if idx < 0 {
+	var rest string
+	if idx := strings.Index(trimmed, "fun "); idx >= 0 {
+		rest = trimmed[idx+4:]
+	} else if strings.HasPrefix(trimmed, "init(") || strings.HasPrefix(trimmed, "init (") {
+		rest = trimmed
+	} else {
 		return "", nil
 	}
 
-	rest := trimmed[idx+4:]
 	openIdx := strings.Index(rest, "(")
 	if openIdx < 0 {
 		return "", nil
@@ -106,9 +110,9 @@ func parseFunctionSignature(trimmed string) (string, []string) {
 	var params []string
 	for _, part := range strings.Split(paramsText, ",") {
 		beforeType := strings.SplitN(part, ":", 2)[0]
-		paramName := strings.TrimSpace(beforeType)
-		if paramName != "" {
-			params = append(params, paramName)
+		fields := strings.Fields(beforeType)
+		if len(fields) > 0 {
+			params = append(params, fields[len(fields)-1])
 		}
 	}
 
@@ -130,17 +134,42 @@ func buildFunctionInfo(source []byte) functionInfo {
 		startLine  int
 		braceDepth int
 	}
+	type typeRange struct {
+		name       string
+		braceDepth int
+	}
 
 	var stack []funcRange
+	var typeStack []typeRange
 	braceDepth := 0
 
 	for lineNum, line := range lines {
 		lineNo := lineNum + 1 // 1-based
 		trimmed := strings.TrimSpace(line)
 
+		// Track enclosing struct / resource / contract declarations
+		for _, kw := range []string{"resource ", "struct ", "contract "} {
+			if idx := strings.Index(trimmed, kw); idx >= 0 && !strings.HasPrefix(trimmed, "//") {
+				rest := strings.TrimSpace(trimmed[idx+len(kw):])
+				fields := strings.FieldsFunc(rest, func(r rune) bool {
+					return r == ' ' || r == '{' || r == ':' || r == '\t'
+				})
+				if len(fields) > 0 && fields[0] != "" {
+					typeStack = append(typeStack, typeRange{
+						name:       fields[0],
+						braceDepth: braceDepth,
+					})
+				}
+				break
+			}
+		}
+
 		// Check for function declaration
 		name, params := parseFunctionSignature(trimmed)
 		if name != "" {
+			if len(typeStack) > 0 {
+				name = typeStack[len(typeStack)-1].name + "." + name
+			}
 			if _, exists := result.paramsByName[name]; !exists {
 				result.paramsByName[name] = params
 			}
@@ -162,6 +191,9 @@ func buildFunctionInfo(source []byte) functionInfo {
 				if len(stack) > 0 && braceDepth == stack[len(stack)-1].braceDepth {
 					stack = stack[:len(stack)-1]
 				}
+				if len(typeStack) > 0 && braceDepth == typeStack[len(typeStack)-1].braceDepth {
+					typeStack = typeStack[:len(typeStack)-1]
+				}
 			}
 		}
 
@@ -176,20 +208,46 @@ func buildFunctionInfo(source []byte) functionInfo {
 	return result
 }
 
+func safeFormatValueAndType(val interpreter.Value, interp *interpreter.Interpreter) (valueStr string, typeStr string, ok bool) {
+	if val == nil {
+		return "", "", false
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			// Partially-initialized composite/resource inside init() can panic
+			// inside runtime.ExportValue or String() when fields are still nil.
+			if valueStr == "" {
+				valueStr = "<uninitialized>"
+			}
+			if typeStr == "" {
+				if st := val.StaticType(interp); st != nil {
+					typeStr = stripScriptLocationPrefix(string(st.ID()))
+				}
+			}
+			valueStr = stripScriptLocationPrefix(valueStr)
+			ok = true
+		}
+	}()
+	valueStr = stripScriptLocationPrefix(fmt.Sprintf("%v", val))
+	cadenceVal, err := runtime.ExportValue(
+		val,
+		interp,
+		interpreter.EmptyLocationRange,
+	)
+	if err == nil && cadenceVal != nil {
+		typeStr = stripScriptLocationPrefix(cadenceVal.Type().ID())
+	} else if st := val.StaticType(interp); st != nil {
+		typeStr = stripScriptLocationPrefix(string(st.ID()))
+	}
+	if typeStr == "String" && len(valueStr) >= 2 && valueStr[0] == '"' && valueStr[len(valueStr)-1] == '"' {
+		valueStr = valueStr[1 : len(valueStr)-1]
+	}
+	return valueStr, typeStr, true
+}
+
 func traceArgFromVariable(name string, variable interpreter.Variable, interp *interpreter.Interpreter) TraceArg {
 	val := variable.GetValue(interp)
-	valueStr := fmt.Sprintf("%v", val)
-	typeStr := ""
-	if val != nil {
-		cadenceVal, err := runtime.ExportValue(
-			val,
-			interp,
-			interpreter.EmptyLocationRange,
-		)
-		if err == nil && cadenceVal != nil {
-			typeStr = cadenceVal.Type().ID()
-		}
-	}
+	valueStr, typeStr, _ := safeFormatValueAndType(val, interp)
 	return TraceArg{
 		Name:        name,
 		Value:       valueStr,
@@ -228,11 +286,18 @@ func traceEventName(event cadence.Event) string {
 	return event.EventType.ID()
 }
 
+func stripScriptLocationPrefix(s string) string {
+	// TestRuntimeInterface uses common.ScriptLocation{0x1}, whose Cadence
+	// printed prefix is "s.0100000000000000000000000000000000000000000000000000000000000000.".
+	const prefix = "s.0100000000000000000000000000000000000000000000000000000000000000."
+	return strings.ReplaceAll(s, prefix, "")
+}
+
 func traceEventPayload(event cadence.Event) string {
 	if event.EventType == nil {
-		return fmt.Sprintf("%v", event)
+		return stripScriptLocationPrefix(fmt.Sprintf("%v", event))
 	}
-	return event.String()
+	return stripScriptLocationPrefix(event.String())
 }
 
 func main() {
@@ -425,15 +490,9 @@ func executeAndTrace(source []byte) error {
 			for name, variable := range activation.FunctionValues() {
 				val := variable.GetValue(stop.Interpreter)
 				if val != nil {
-					cadenceVal, err := runtime.ExportValue(
-						val,
-						stop.Interpreter,
-						interpreter.EmptyLocationRange,
-					)
-					valueStr := fmt.Sprintf("%v", val)
-					typeStr := ""
-					if err == nil && cadenceVal != nil {
-						typeStr = cadenceVal.Type().ID()
+					valueStr, typeStr, ok := safeFormatValueAndType(val, stop.Interpreter)
+					if !ok || valueStr == "<uninitialized>" {
+						continue
 					}
 					emit(TraceEvent{
 						Type:        "variable",
