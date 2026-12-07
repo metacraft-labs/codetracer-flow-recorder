@@ -14,22 +14,41 @@
 # Wire-up: see `Justfile` (`just lint` and `just test` both run this
 # script).
 #
+# Usage: verify-cli-convention-no-silent-skip.sh [RECORDER-BINARY]
+#
 # Exit codes:
 #   0  all assertions held
 #   1  at least one assertion failed (the failing line is printed to
 #      stderr and the script exits at the first failure for clarity)
+#   2  more than one argument was given
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-# Build the binary if it isn't already built (cargo build is a no-op
-# when nothing has changed).  We use --quiet so the output of this
-# script stays focused on verification results.
-( cd "${REPO_ROOT}" && cargo build --locked --quiet )
-
-BIN="${REPO_ROOT}/target/debug/codetracer-flow-recorder"
+# The binary to verify. A caller that has already built the recorder passes
+# it as the first argument, and the script then runs no cargo command. The
+# Justfile's recipes do this: a cargo build that refreshes
+# target/debug/codetracer-flow-recorder deletes the old file first, and on
+# Windows deleting an executable that the test suite ran seconds earlier can
+# fail with "Access is denied" (os error 5), failing a run whose tests passed.
+# Without an
+# argument the script builds the debug binary itself (cargo build is a no-op
+# when nothing has changed); --quiet keeps the output on the verification.
+if [[ $# -gt 1 ]]; then
+  echo "usage: $0 [RECORDER-BINARY]" >&2
+  exit 2
+fi
+if [[ $# -eq 1 ]]; then
+  BIN="$1"
+else
+  ( cd "${REPO_ROOT}" && cargo build --locked --quiet )
+  BIN="${REPO_ROOT}/target/debug/codetracer-flow-recorder"
+fi
+if [[ ! -x "${BIN}" && -x "${BIN}.exe" ]]; then
+  BIN="${BIN}.exe"
+fi
 if [[ ! -x "${BIN}" ]]; then
   echo "ERROR: recorder binary not found at ${BIN}" >&2
   exit 1

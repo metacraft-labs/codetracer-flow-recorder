@@ -1,0 +1,85 @@
+name: Replay smoke
+
+# Runs `just replay-smoke`: replays a Flow mainnet transaction end to end
+# against the public mainnet access node and fails unless the replay reproduced
+# the chain's result. It needs network access to that node and nothing else (no
+# credentials), so it runs daily and on demand rather than on every change: a
+# change must not be refused because a third-party node is unreachable. The
+# committed fixture under tests/fixtures/replay/ covers the replay path on
+# every change (ci.yml).
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      tx:
+        description: "Flow mainnet transaction id to replay (empty: the recipe's default)"
+        required: false
+        default: ""
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  replay-smoke:
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate CI token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+
+      - name: Setup dev env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: nix
+          gh-token: ${{ steps.app-token.outputs.token }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-cache: ${{ vars.ATTIC_CACHE }}
+          attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+
+      - name: Build the Nim trace writer library (sibling artifact)
+        # The same preparation as ci.yml's build step needs.
+        run: |
+          dev-exec bash -c '
+            set -euo pipefail
+            cd "${GITHUB_WORKSPACE}/../codetracer-trace-format-nim"
+            nimble install -y stew results
+            nim c --app:staticlib --mm:arc --noMain -d:release -p:src \
+              -o:libcodetracer_trace_writer.a src/codetracer_trace_writer_ffi.nim
+          '
+          echo "CODETRACER_NIM_LIB_DIR=${GITHUB_WORKSPACE}/../codetracer-trace-format-nim" >> "$GITHUB_ENV"
+
+      - name: Replay a mainnet transaction
+        env:
+          TX: ${{ github.event.inputs.tx }}
+        run: |
+          if [ -n "${TX}" ]; then
+            # The recipe splices the id into a shell line: accept only an id.
+            tx_re='^(0x)?[0-9a-fA-F]{64}$'
+            if ! [[ "${TX}" =~ $tx_re ]]; then
+              echo "::error::not a Flow transaction id: ${TX}"
+              exit 1
+            fi
+            dev-exec just replay-smoke "${TX}"
+          else
+            dev-exec just replay-smoke
+          fi
+
+      - name: Upload the replay output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: replay-smoke
+          path: target/replay-smoke/
+          retention-days: 7
+          if-no-files-found: warn

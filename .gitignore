@@ -10,3 +10,6 @@ Cargo.lock
 
 # Local Nix flake input overrides (machine-specific; never committed)
 .env
+
+# OS packages `just build-package` writes
+/packaging/dist/

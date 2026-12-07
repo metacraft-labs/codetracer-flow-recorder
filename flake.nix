@@ -54,6 +54,14 @@
             # runs, and a mismatched clippy can refuse to load at all.
             pkgs.rustfmt
             pkgs.clippy
+
+            # The Justfile's recipes, which CI runs through this shell
+            # (`check-cargo-lock`, `verify-package`, `replay-smoke`): `just`
+            # itself, `jq` for the replay verdict `replay-smoke` checks, and
+            # `python3` for the `verify-package` / `bump-version` recipe bodies.
+            pkgs.just
+            pkgs.jq
+            pkgs.python3
           ];
 
           # `cargo <subcommand>` looks for `cargo-<subcommand>` in

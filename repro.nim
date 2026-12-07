@@ -183,9 +183,15 @@ package codetracer_flow_recorder:
       let decoderBuild = buildCtPrint(nimRoot, after = @[testsBuild.action])
       let decoderBinary = ctPrintPath(nimRoot)
 
+    # The ct-print-backed tests skip, and a skipped test passes, when ct-print
+    # is missing (tests/common/mod.rs). The variable turns that skip into a
+    # failure on every platform, as in `just test`: where no decoder edge
+    # builds ct-print (Windows, above), the run fails and names the missing
+    # decoder instead of passing without decoding a trace.
     let testsRun = cargo.test(
       locked = true,
       actionId = "codetracer-flow-recorder.cargo-test-run",
+      extraEnv = @[("CODETRACER_FLOW_RECORDER_REQUIRE_CT_PRINT", "1")],
       after = (when not defined(windows): @[testsBuild.action, decoderBuild]
                else: @[testsBuild.action]),
       extraInputs = (when not defined(windows):

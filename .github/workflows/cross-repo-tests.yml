@@ -195,14 +195,24 @@ jobs:
       - name: Run Cadence smoke tests
         run: |
           cd "$GITHUB_WORKSPACE/../codetracer-vscode-extension"
-          nix develop -c just _xvfb-run \
+          nix develop -c bash "$GITHUB_WORKSPACE/.github/scripts/test-counts.sh" \
+            run --log "$RUNNER_TEMP/wdio-test-output.log" -- just _xvfb-run \
             "npx wdio run wdio.conf.ts --spec test/wdio/specs/smoke/cadence.e2e.ts"
 
       - name: Run Cadence deep tests
         run: |
           cd "$GITHUB_WORKSPACE/../codetracer-vscode-extension"
-          nix develop -c just _xvfb-run \
+          nix develop -c bash "$GITHUB_WORKSPACE/.github/scripts/test-counts.sh" \
+            run --log "$RUNNER_TEMP/wdio-test-output.log" -- just _xvfb-run \
             "npx wdio run wdio.conf.ts --spec test/wdio/specs/deep/cadence-deep.e2e.ts"
+
+      - name: Test counts
+        # One `TEST-COUNTS:` line for both WDIO runs above, from the Mocha
+        # summaries they wrote to the log. It runs whatever they did and never
+        # fails the job: the test steps' own statuses decide the outcome.
+        if: always()
+        continue-on-error: true
+        run: bash .github/scripts/test-counts.sh count "$RUNNER_TEMP/wdio-test-output.log"
 
       - name: Collect diagnostics on failure
         if: failure()

@@ -136,6 +136,27 @@ Test programs live in:
 
 - `test-programs/cadence/` -- Cadence smart contract examples
 
+`just test` fails, rather than skipping the trace-decoding tests, when it
+cannot build `ct-print`. It prints a `TEST-COUNTS: executed=N passed=N
+failed=N skipped=N` line at the end, as every CI test job does.
+
+#### What CI runs
+
+| Recipe or suite | Where |
+|---|---|
+| `cargo test`, formatting, clippy, `check-cargo-lock` | `ci.yml`, every change, Linux x64/arm64 and macOS arm64 |
+| `verify-package` for every channel (deb and rpm built first) | `ci.yml`, every change, Linux x64 |
+| `repro build`, `repro test`, `just build`, `just test` | `ci-reprobuild.yml`, every change, Linux, macOS and Windows |
+| WebdriverIO smoke and deep tests in the VS Code extension | `cross-repo-tests.yml`, every change |
+| `replay-smoke` | `replay-smoke.yml`, daily and on demand: it needs the public Flow mainnet access node, so an unreachable node must not block a change |
+
+Not run by CI: `build-package nix`, because the generated
+`packaging/nix/default.nix` builds from the source tree alone and the crate's
+path dependencies on `../codetracer-trace-format` are outside it
+(`verify-package nix` checks only that the derivation exists), and the
+`publish-*` workflows, which run on a release tag and need the package
+registries' credentials.
+
 ### Examples
 
 See [`examples/`](examples/README.md) for a short, hands-on walkthrough

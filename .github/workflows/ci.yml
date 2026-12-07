@@ -71,9 +71,8 @@ jobs:
         # live in this repo's Cargo.lock. Without `--locked` the steps below
         # silently rewrote a stale lock and passed, while every `--locked`
         # build elsewhere (`just build-release`, which codetracer's sibling
-        # build runs) failed on it. The same command as `just
-        # check-cargo-lock`, spelled out because the dev shell has no `just`.
-        run: dev-exec cargo metadata --locked --format-version 1 >/dev/null
+        # build runs) failed on it.
+        run: dev-exec just check-cargo-lock
 
       - name: Check formatting
         run: dev-exec cargo fmt -- --check
@@ -99,7 +98,10 @@ jobs:
           CODETRACER_FLOW_RECORDER_REQUIRE_CT_PRINT: "1"
         run: |
           set -euo pipefail
-          OUTPUT=$(dev-exec cargo test --locked --all-targets 2>&1) || { echo "$OUTPUT"; exit 1; }
+          # test-counts.sh appends a `TEST-COUNTS:` line to the output and
+          # exits with cargo's own status, so a failure is never hidden by it.
+          OUTPUT=$(dev-exec bash .github/scripts/test-counts.sh run -- \
+            cargo test --locked --all-targets 2>&1) || { echo "$OUTPUT"; exit 1; }
           echo "$OUTPUT"
           # Guard against silently empty test suites. Matched with bash's own
           # `[[ =~ ]]` rather than grep: this line runs in the step shell, not
@@ -111,6 +113,26 @@ jobs:
             echo "::error::Zero tests passed — check that test binaries are compiling correctly"
             exit 1
           fi
+
+      - name: Verify the OS packaging channels
+        # `just verify-package` for every channel, strict: a missing tool or a
+        # missing artifact fails instead of printing SKIP. deb and rpm are
+        # built first, from the debug binary above (the checks read package
+        # metadata, not the binary). One leg is enough: the manifests are the
+        # same on every platform, and dpkg-deb/rpmbuild are Linux tools.
+        if: contains(matrix.runner, 'linux') && contains(matrix.runner, 'x64')
+        env:
+          CT_VERIFY_STRICT: "1"
+          CT_PACKAGING_CHANNELS: deb,rpm
+          CT_RECORDER_BINARY: ${{ github.workspace }}/target/debug/codetracer-flow-recorder
+        run: |
+          nix shell --inputs-from . nixpkgs#dpkg nixpkgs#rpm nixpkgs#ruby --command \
+            dev-exec bash -euo pipefail -c '
+              bash packaging/build-all.sh
+              for channel in homebrew nix aur deb rpm scoop chocolatey; do
+                just verify-package "$channel"
+              done
+            '
 
       - name: Upload test logs on failure
         if: failure()

@@ -29,22 +29,28 @@ build-release:
 build-decoder:
   cd ../codetracer-trace-format-nim && nimble buildCtPrint
 
-test: build-decoder
-  cargo test --locked
-  bash tests/verify-cli-convention-no-silent-skip.sh
+# The ct-print-backed tests skip, and a skipped test passes, when ct-print is
+# missing. `test` builds it first and forbids the skip (tests/common/mod.rs), so
+# a ct-print build that fails cannot leave a green run that asserted nothing.
+# The test output is summarised as a `TEST-COUNTS:` line, which CI logs carry.
+# The CLI check runs on the binary `build` and `cargo test` produced; see the
+# script's header for why it must not rebuild it here.
+test: build-decoder build
+  CODETRACER_FLOW_RECORDER_REQUIRE_CT_PRINT=1 bash .github/scripts/test-counts.sh run -- cargo test --locked
+  bash tests/verify-cli-convention-no-silent-skip.sh target/debug/codetracer-flow-recorder
 
 t: test
 
 test-rust:
   cargo test --locked
 
-verify-cli-convention:
-  bash tests/verify-cli-convention-no-silent-skip.sh
+verify-cli-convention: build
+  bash tests/verify-cli-convention-no-silent-skip.sh target/debug/codetracer-flow-recorder
 
-lint:
+lint: build
   cargo fmt --check
   cargo clippy --locked --all-targets -- -D warnings
-  bash tests/verify-cli-convention-no-silent-skip.sh
+  bash tests/verify-cli-convention-no-silent-skip.sh target/debug/codetracer-flow-recorder
 
 format:
   cargo fmt
@@ -56,7 +62,8 @@ build-replay-helper:
   nix build .#cadence-replay-helper -o target/replay-helper
 
 # Replay a Flow mainnet transaction end to end against the public access node
-# and fail unless the replay reproduced the chain's result. Needs network.
+# and fail unless the replay reproduced the chain's result. Needs network: CI
+# runs it on a schedule (.github/workflows/replay-smoke.yml), not per change.
 replay-smoke tx="c8f9190752baabcbe010c201d4b34bcda9c3de91b53a6fe6accf8d95442e0611": build build-replay-helper
   rm -rf target/replay-smoke
   CADENCE_REPLAY_HELPER_BIN=target/replay-helper/bin/cadence-replay-helper \
