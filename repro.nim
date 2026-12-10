@@ -26,6 +26,7 @@
 import std/os
 import repro_project_dsl
 import repro_dsl_stdlib/foreign_env
+import tools/source_inputs
 import "../codetracer-trace-format-nim/build_writer_artifacts"
 
 package codetracer_flow_recorder:
@@ -170,6 +171,15 @@ package codetracer_flow_recorder:
     # startup pass the decoder and the test edges are not constructed.
     # `providerStartupBodyActive()` says which pass this is.
     if not providerStartupBodyActive():
+      # The tests read the fixtures under `tests/` and `test-programs/` at
+      # run time, so Cargo's depfile does not name them, and a declared
+      # directory is keyed by its identity, not by the files beneath it.
+      # Bind every regular file under those roots (keyed by content) and
+      # register each directory's membership with the provider, so a changed,
+      # added or removed fixture re-runs the test edges as `just test` does.
+      let fixtureInputs = completeRegularSourceInputs(
+        activeProviderProjectRoot(), ["tests", "test-programs"])
+
       let testsBuild = cargo.test(
         locked = true,
         noRun = true,
@@ -178,7 +188,7 @@ package codetracer_flow_recorder:
           "Cargo.toml", "Cargo.lock",
           "src", "build.rs", "go-helper", "tests", "test-programs",
           "../codetracer-trace-format/codetracer_ctfs"
-        ],
+        ] & fixtureInputs,
         extraOutputs = @["target/debug/deps"])
 
       # The decoder (ctPrint) and the bash CLI-convention verification are
@@ -209,12 +219,12 @@ package codetracer_flow_recorder:
           @["Cargo.toml", "Cargo.lock",
             "src", "tests", "test-programs", "go-helper", "build.rs",
             "target/debug/deps", decoderBinary,
-            "../codetracer-trace-format/codetracer_ctfs"]
+            "../codetracer-trace-format/codetracer_ctfs"] & fixtureInputs
           else:
           @["Cargo.toml", "Cargo.lock",
             "src", "tests", "test-programs", "go-helper", "build.rs",
             "target/debug/deps",
-            "../codetracer-trace-format/codetracer_ctfs"]))
+            "../codetracer-trace-format/codetracer_ctfs"] & fixtureInputs))
 
       var testActions = @[recorderBuild, testsBuild.action, testsRun.action]
 
@@ -225,7 +235,8 @@ package codetracer_flow_recorder:
           actionId = "codetracer-flow-recorder.verify-cli-convention",
           after = @[testsRun.action],
           extraInputs = @["tests/verify-cli-convention-no-silent-skip.sh",
-                          "Cargo.toml", "Cargo.lock", "src", "build.rs", "go-helper"],
+                          "Cargo.toml", "Cargo.lock", "src", "build.rs", "go-helper"] &
+                        fixtureInputs,
           cacheable = false)
         testActions.add(cliVerify)
         appendRegisteredActionToolIdentityRefs(cliVerify.id, ["sh", "bash", "dirname", "grep"])
