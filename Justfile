@@ -32,6 +32,7 @@ build-decoder:
 test: build-decoder
   cargo test --locked
   bash tests/verify-cli-convention-no-silent-skip.sh
+  bash tests/verify-cli-convention-target-dir.sh
 
 t: test
 
@@ -42,6 +43,15 @@ test-rust:
 # ci-test-audit: covered-by test and lint (both run this script)
 verify-cli-convention:
   bash tests/verify-cli-convention-no-silent-skip.sh
+
+# The CLI-convention verifier must run the recorder Cargo built wherever the
+# target directory is (CARGO_TARGET_DIR or build.target-dir), never a
+# hard-coded target/debug one, and still fail when there is no build. Runs
+# the verifier against a stub crate in scratch checkouts, so it needs no
+# recorder build (seconds).
+# ci-test-audit: covered-by test (it runs this script too)
+verify-cli-convention-target-dir:
+  bash tests/verify-cli-convention-target-dir.sh
 
 # The packaging checks are static checks of the files under packaging/, so
 # they run here, on every CI leg that runs `lint`: the channels verified in

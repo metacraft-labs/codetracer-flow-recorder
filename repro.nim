@@ -110,6 +110,16 @@ package codetracer_flow_recorder:
     "bash"
     "dirname"
     "grep"
+    # ``tests/verify-cli-convention-target-dir.sh`` (the verifier's
+    # target-directory regression test) builds scratch stub checkouts,
+    # marks a planted stale binary executable and finds the stub's build
+    # by name.
+    "mktemp"
+    "mkdir"
+    "cp"
+    "chmod"
+    "find"
+    "rm"
     # just runs the Justfile recipes, which CI's cross-check steps call
     # through `dev-exec` (`repro exec`), so it must be declared here.
     "just"
@@ -240,6 +250,22 @@ package codetracer_flow_recorder:
           cacheable = false)
         testActions.add(cliVerify)
         appendRegisteredActionToolIdentityRefs(cliVerify.id, ["sh", "bash", "dirname", "grep"])
+
+        # ``just test`` runs the verifier's target-directory regression
+        # test right after it. It copies the verifier, unchanged, into
+        # scratch checkouts of a stub crate (no ``target/`` by
+        # construction) and builds only that stub, never the recorder,
+        # so it has no ``after``. Non-cacheable, like the verifier.
+        let cliTargetDirVerify = shell(
+          command = "bash tests/verify-cli-convention-target-dir.sh",
+          actionId = "codetracer-flow-recorder.verify-cli-convention-target-dir",
+          extraInputs = @["tests/verify-cli-convention-target-dir.sh",
+                          "tests/verify-cli-convention-no-silent-skip.sh"],
+          cacheable = false)
+        testActions.add(cliTargetDirVerify)
+        appendRegisteredActionToolIdentityRefs(cliTargetDirVerify.id,
+          ["sh", "bash", "dirname", "grep", "mktemp", "mkdir", "cp", "chmod",
+            "find", "rm"])
 
       for action in testActions:
         appendRegisteredActionToolIdentityRefs(action.id,
