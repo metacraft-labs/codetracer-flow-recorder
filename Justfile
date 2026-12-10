@@ -43,6 +43,14 @@ test-rust:
 verify-cli-convention:
   bash tests/verify-cli-convention-no-silent-skip.sh
 
+# The CLI-convention verifier must run the recorder Cargo built wherever the
+# target directory is (CARGO_TARGET_DIR outside the checkout, as on some CI
+# runners) and still fail when there is none. This builds the recorder into
+# an empty scratch CARGO_TARGET_DIR, so it costs a clean debug build.
+# Check the CLI-convention verifier with CARGO_TARGET_DIR outside the checkout
+verify-cli-convention-target-dir:
+  bash tests/verify-cli-convention-target-dir.sh
+
 # The packaging checks are static checks of the files under packaging/, so
 # they run here, on every CI leg that runs `lint`: the channels verified in
 # source form, and the test that keeps `verify-package` from reporting OK for
