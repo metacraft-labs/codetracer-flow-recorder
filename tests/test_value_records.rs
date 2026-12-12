@@ -382,6 +382,19 @@ fn a_present_optional_wraps_the_inner_value() {
     assert_eq!(value_of("true", Some("Bool?")), "Variant(Some, Bool(true))");
 }
 
+/// Only `T?` with a type before the `?` is an optional: a bare `?` names no
+/// type, so its value is recorded by its printed form, not wrapped.
+#[test]
+fn a_bare_question_mark_is_not_an_optional_type() {
+    for printed in ["nil", "5"] {
+        let recorded = value_of(printed, Some("?"));
+        assert!(
+            !recorded.starts_with("Variant("),
+            "{printed:?} typed `?` is not an optional: {recorded}"
+        );
+    }
+}
+
 #[test]
 fn an_enum_case_is_a_variant_named_after_the_case() {
     assert_eq!(
