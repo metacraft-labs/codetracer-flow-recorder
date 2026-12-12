@@ -67,6 +67,20 @@ impl Helper {
     /// printing a call, two steps and a return (or, on failure, a message on
     /// stderr).
     fn new(verdict: &str, status: i32) -> Self {
+        Self::with_stream(
+            verdict,
+            status,
+            "printf 'transaction { execute { let x = 1 } }\\n' > \"$src/t.abcd.cdc\"\n\
+             echo '{\"type\":\"call\",\"name\":\"execute\"}'\n\
+             echo '{\"type\":\"step\",\"file\":\"t.abcd.cdc\",\"line\":1,\"column\":15}'\n\
+             echo '{\"type\":\"variable\",\"name\":\"x\",\"value\":\"1\",\"cadence_type\":\"Int\"}'\n\
+             echo '{\"type\":\"return\"}'\n",
+        )
+    }
+
+    /// The same stand-in, but on success it runs `stream` (shell, with the
+    /// source directory in `$src`) to write sources and print the NDJSON.
+    fn with_stream(verdict: &str, status: i32, stream: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let args = dir.path().join("args.txt");
         let verdict_file = dir.path().join("verdict.json");
@@ -81,12 +95,8 @@ impl Helper {
                prev=\"$a\"\n\
              done\n\
              if [ {status} -ne 0 ]; then echo 'access node refused the block' >&2; exit {status}; fi\n\
-             printf 'transaction {{ execute {{ let x = 1 }} }}\\n' > \"$src/t.abcd.cdc\"\n\
              cp '{verdict}' \"$out\"\n\
-             echo '{{\"type\":\"call\",\"name\":\"execute\"}}'\n\
-             echo '{{\"type\":\"step\",\"file\":\"t.abcd.cdc\",\"line\":1,\"column\":15}}'\n\
-             echo '{{\"type\":\"variable\",\"name\":\"x\",\"value\":\"1\",\"cadence_type\":\"Int\"}}'\n\
-             echo '{{\"type\":\"return\"}}'\n",
+             {stream}",
             args = args.display(),
             verdict = verdict_file.display(),
         );
@@ -211,6 +221,27 @@ fn replay_fails_with_the_helpers_message_when_the_helper_fails() {
         stderr.contains("access node refused the block"),
         "the helper's stderr is reported: {stderr}"
     );
+}
+
+/// A step that names no file is not a candidate for the entry source: with
+/// no step in the transaction script, the entry is the first step that names
+/// a file.
+#[cfg(unix)]
+#[test]
+fn a_step_without_a_file_is_not_taken_as_the_entry_source() {
+    let helper = Helper::with_stream(
+        &verdict(FIXTURE_MS, FIXTURE_TX),
+        0,
+        "printf 'access(all) fun f() {\\n  let y = 2\\n}\\n' > \"$src/Lib.cdc\"\n\
+         echo '{\"type\":\"step\",\"file\":\"\",\"line\":1}'\n\
+         echo '{\"type\":\"step\",\"file\":\"Lib.cdc\",\"line\":2}'\n\
+         echo '{\"type\":\"variable\",\"name\":\"y\",\"value\":\"2\",\"cadence_type\":\"Int\"}'\n",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out");
+    let output = helper.replay(&out, &[]);
+    assert_ok(&output);
+    assert!(!ct_bytes(&out).is_empty());
 }
 
 /// `--recording-id derive` takes the id from the verdict's block time and
