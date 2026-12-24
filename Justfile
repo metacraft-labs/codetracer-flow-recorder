@@ -81,10 +81,17 @@ build-replay-helper:
 # and on demand with a chosen transaction), not on push: an outage of the
 # public access node must not redden the mainline, and a regression must
 # still be seen.
+# The recorder runs through `cargo run`, not from target/debug/: Cargo builds
+# into whatever target directory its configuration selects (CARGO_TARGET_DIR,
+# build.target-dir), and CI runners point CARGO_TARGET_DIR outside the
+# checkout, where target/debug/ holds no recorder (the same rule as
+# tests/verify-cli-convention-no-silent-skip.sh). `build` has already built it,
+# so `cargo run` only resolves the path.
 replay-smoke tx="c8f9190752baabcbe010c201d4b34bcda9c3de91b53a6fe6accf8d95442e0611": build build-replay-helper
   rm -rf target/replay-smoke
   CADENCE_REPLAY_HELPER_BIN=target/replay-helper/bin/cadence-replay-helper \
-    target/debug/codetracer-flow-recorder replay --tx-hash {{tx}} -o target/replay-smoke
+    cargo run --locked --quiet --bin codetracer-flow-recorder -- \
+    replay --tx-hash {{tx}} -o target/replay-smoke
   jq -e '.reproduced and (.observationPerturbed | not)' target/replay-smoke/replay-verdict.json
 
 fmt: format
