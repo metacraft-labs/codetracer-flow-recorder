@@ -26,12 +26,14 @@ jobs:
   # That leg goes without the Attic cache and the S3 log mirror, which
   # only speed up later runs and keep failure logs.
   choose-linux-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
     with:
       preferred: ubuntu-24.04-arm
       fallback: '["self-hosted","linux","arm64"]'
 
   lint-and-test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: choose-linux-arm64
     name: Lint and test (${{ join(matrix.runner, '-') }})
     strategy:
