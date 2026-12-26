@@ -40,7 +40,7 @@ jobs:
         runner: [[self-hosted, linux, x64], [self-hosted, macos, arm64]]
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup dev env
         # setup-dev-env clones the siblings listed in .github/sibling-repos
@@ -123,7 +123,7 @@ jobs:
 
       - name: Upload test logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-logs-${{ join(matrix.runner, '-') }}
           path: target/
@@ -131,7 +131,7 @@ jobs:
       - name: Mirror test logs to S3 (non-blocking)
         if: failure()
         continue-on-error: true
-        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@dev
+        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@24155c68b2084a6fc60767c203e3d1d8505198ca # dev on 2026-12-25
         with:
           path: target/
           prefix: test-logs-${{ join(matrix.runner, '-') }}/${{ github.run_id }}
