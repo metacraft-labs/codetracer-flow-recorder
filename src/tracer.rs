@@ -2225,17 +2225,25 @@ impl CadenceTracer {
         }
     }
 
-    /// Stage a typed call argument both as a step-local (so it appears
-    /// in the locals pane for the call site) and on the call record's
-    /// pending-args buffer (so the calltrace pane shows
-    /// `f(name=value)`).
+    /// Stage a typed call argument both on the call record's pending-args
+    /// buffer (so the calltrace pane shows `f(name=value)`) and as a
+    /// variable of the CALLEE's first step, where the parameter is in scope.
     ///
-    /// Mirrors the writer's `arg()` helper but routes Bool / String
-    /// through the typed-CBOR path so the variant tag survives the
-    /// round-trip — see `register_typed_variable` for the rationale.
+    /// The variable is always deferred, never written while a step is open.
+    /// This runs before `register_call`, so an open step here is the
+    /// caller's call-site step: writing the parameter now would attach it
+    /// there, because `register_call` flushes the pending step together
+    /// with every value staged on it into the caller's frame. Deferred, it
+    /// is written by the next `open_step`, which follows `register_call`
+    /// and is the callee's first step: a call's arguments belong to the
+    /// callee's frame. The writer's own `arg()` helper defers its variable
+    /// the same way.
+    ///
+    /// Bool / String go through the typed-CBOR path so the variant tag
+    /// survives the round-trip — see `write_variable` for the rationale.
     fn register_typed_arg(&mut self, name: &str, value: ValueRecord) -> FullValueRecord {
         let cbor = self.streaming_encoder.encode(&value).to_vec();
-        self.register_typed_variable(name, value.clone());
+        self.deferred_vars.push((name.to_string(), value.clone()));
         TraceWriter::register_call_arg(&mut *self.writer, name, &cbor);
         FullValueRecord {
             variable_id: codetracer_trace_types::VariableId(0),

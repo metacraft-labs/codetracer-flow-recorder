@@ -32,6 +32,7 @@ build-decoder:
 test: build-decoder
   cargo test --locked
   bash tests/verify-cli-convention-no-silent-skip.sh
+  bash tests/verify-cli-convention-target-dir.sh
 
 t: test
 
@@ -42,6 +43,15 @@ test-rust:
 # ci-test-audit: covered-by test and lint (both run this script)
 verify-cli-convention:
   bash tests/verify-cli-convention-no-silent-skip.sh
+
+# The CLI-convention verifier must run the recorder Cargo built wherever the
+# target directory is (CARGO_TARGET_DIR or build.target-dir), never a
+# hard-coded target/debug one, and still fail when there is no build. Runs
+# the verifier against a stub crate in scratch checkouts, so it needs no
+# recorder build (seconds).
+# ci-test-audit: covered-by test (it runs this script too)
+verify-cli-convention-target-dir:
+  bash tests/verify-cli-convention-target-dir.sh
 
 # The packaging checks are static checks of the files under packaging/, so
 # they run here, on every CI leg that runs `lint`: the channels verified in
@@ -71,10 +81,17 @@ build-replay-helper:
 # and on demand with a chosen transaction), not on push: an outage of the
 # public access node must not redden the mainline, and a regression must
 # still be seen.
+# The recorder runs through `cargo run`, not from target/debug/: Cargo builds
+# into whatever target directory its configuration selects (CARGO_TARGET_DIR,
+# build.target-dir), and CI runners point CARGO_TARGET_DIR outside the
+# checkout, where target/debug/ holds no recorder (the same rule as
+# tests/verify-cli-convention-no-silent-skip.sh). `build` has already built it,
+# so `cargo run` only resolves the path.
 replay-smoke tx="c8f9190752baabcbe010c201d4b34bcda9c3de91b53a6fe6accf8d95442e0611": build build-replay-helper
   rm -rf target/replay-smoke
   CADENCE_REPLAY_HELPER_BIN=target/replay-helper/bin/cadence-replay-helper \
-    target/debug/codetracer-flow-recorder replay --tx-hash {{tx}} -o target/replay-smoke
+    cargo run --locked --quiet --bin codetracer-flow-recorder -- \
+    replay --tx-hash {{tx}} -o target/replay-smoke
   jq -e '.reproduced and (.observationPerturbed | not)' target/replay-smoke/replay-verdict.json
 
 fmt: format

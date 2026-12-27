@@ -1230,6 +1230,259 @@ fn test_nested_calls_test_via_ct_print_full() {
     );
 }
 
+/// What one evaluation of [`frame_attribution_violations`] saw.
+struct FrameAttributionReport {
+    calls_checked: usize,
+    args_checked: usize,
+    /// Calls (by `call_key`) whose entry step is not the callee's entry line
+    /// in the callee's own frame.
+    line_violations: std::collections::BTreeMap<u64, String>,
+    /// Calls whose arguments are missing from the entry step, or present on
+    /// the caller's step before it.
+    param_violations: std::collections::BTreeMap<u64, String>,
+}
+
+/// The recorder frame-attribution rule (a callee's entry step and its
+/// arguments are in the callee's frame, never the caller's), as ONE predicate the
+/// rule and the control both call. `events` is a `ct-print --json-events`
+/// array, `call_args` maps `call_key` to the call record's `args` from
+/// `ct-print --full`, and `entry_line` names each callee's entry line.
+///
+/// For every call at depth >= 1 it inspects the step at
+/// `entry_step + entry_offset` (the rule passes 0, the control 1):
+///
+/// - line: that step is the callee's entry line, in the callee's frame (same
+///   function, same depth);
+/// - params: every argument of the call record is a variable of that step
+///   with the same value, and no argument's NAME is a variable of the step
+///   before it (the caller's call-site step). The fixture gives every
+///   function distinct parameter names, so a name there can only be the
+///   callee's parameter attached one step early.
+fn frame_attribution_violations(
+    events: &[serde_json::Value],
+    call_args: &std::collections::HashMap<u64, Vec<(String, serde_json::Value)>>,
+    entry_line: &std::collections::HashMap<String, i64>,
+    entry_offset: u64,
+) -> FrameAttributionReport {
+    use std::collections::{BTreeMap, HashMap};
+    // step_index -> (line, function, depth, varname -> value)
+    let mut steps: HashMap<u64, (i64, String, i64, HashMap<String, serde_json::Value>)> =
+        HashMap::new();
+    let mut last: Option<u64> = None;
+    for e in events {
+        match e["type"].as_str() {
+            Some("step") => {
+                let idx = e["step_index"].as_u64().expect("step_index");
+                steps.insert(
+                    idx,
+                    (
+                        e["line"].as_i64().expect("step line"),
+                        e["function"].as_str().unwrap_or("").to_string(),
+                        e["depth"].as_i64().unwrap_or(-1),
+                        HashMap::new(),
+                    ),
+                );
+                last = Some(idx);
+            }
+            Some("value") => {
+                let idx = last.expect("value event before any step");
+                steps.get_mut(&idx).unwrap().3.insert(
+                    e["varname"].as_str().expect("varname").to_string(),
+                    e["value"].clone(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let mut report = FrameAttributionReport {
+        calls_checked: 0,
+        args_checked: 0,
+        line_violations: BTreeMap::new(),
+        param_violations: BTreeMap::new(),
+    };
+    for call in events.iter().filter(|e| e["type"] == "call") {
+        let depth = call["depth"].as_i64().expect("call depth");
+        if depth < 1 {
+            continue;
+        }
+        report.calls_checked += 1;
+        let key = call["call_key"].as_u64().expect("call_key");
+        let function = call["function"].as_str().expect("call function");
+        let at = call["entry_step"].as_u64().expect("entry_step") + entry_offset;
+        let step = steps.get(&at);
+        match (entry_line.get(function), step) {
+            (None, _) => {
+                report
+                    .line_violations
+                    .insert(key, format!("call to {function}: no expected entry line"));
+            }
+            (_, None) => {
+                report
+                    .line_violations
+                    .insert(key, format!("call to {function}: no step {at}"));
+            }
+            (Some(want), Some((line, step_fn, step_depth, _))) => {
+                if line != want || step_fn != function || *step_depth != depth {
+                    report.line_violations.insert(
+                        key,
+                        format!(
+                            "call to {function} (depth {depth}): step {at} is line {line} in \
+                             {step_fn} at depth {step_depth}, want line {want} in {function} \
+                             at depth {depth}"
+                        ),
+                    );
+                }
+            }
+        }
+        for (name, value) in call_args.get(&key).map(Vec::as_slice).unwrap_or(&[]) {
+            report.args_checked += 1;
+            let on_entry = step.and_then(|s| s.3.get(name));
+            if on_entry != Some(value) {
+                report
+                    .param_violations
+                    .entry(key)
+                    .or_default()
+                    .push_str(&format!(
+                        "call to {function}: argument {name}={value} is not on step {at} \
+                     (found {on_entry:?}); "
+                    ));
+            }
+            let caller_step = at.checked_sub(1).and_then(|i| steps.get(&i));
+            if let Some(v) = caller_step.and_then(|s| s.3.get(name)) {
+                report
+                    .param_violations
+                    .entry(key)
+                    .or_default()
+                    .push_str(&format!(
+                        "call to {function}: argument {name} is on the caller's step {} as {v}; ",
+                        at - 1
+                    ));
+            }
+        }
+    }
+    report
+}
+
+/// Regression pin for the frame-attribution invariant on call arguments.
+/// Before the fix, `register_typed_arg` wrote each argument as a variable
+/// while the caller's call-site step was still open, so `register_call`
+/// flushed the callee's parameters into the caller's frame (`x` on outer's
+/// line, `a` / `b` on middle's line).
+#[test]
+fn test_nested_calls_params_attach_to_callee_entry_step() {
+    let test_name = "test_nested_calls_params_attach_to_callee_entry_step";
+    let Some(ct_print) = ct_print_or_skip(test_name) else {
+        return;
+    };
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let source_path = test_programs_dir().join("nested_calls_test.cdc");
+    run_tracer_from_ndjson(NESTED_CALLS_NDJSON, &source_path, &out_dir);
+    let ct_files = ct_files_in(&out_dir);
+    assert_eq!(ct_files.len(), 1, "expected one .ct container");
+
+    let run = |mode: &str| -> serde_json::Value {
+        let out = Command::new(&ct_print)
+            .arg(mode)
+            .arg(&ct_files[0])
+            .output()
+            .expect("run ct-print");
+        assert!(
+            out.status.success(),
+            "ct-print {mode} should succeed; stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // `--json-events` prints each value's raw CBOR bytes as a `data`
+        // string without escaping them, so its output is not valid UTF-8
+        // and `serde_json::from_slice` refuses it. The predicate never reads
+        // `data`, so the lossy decode changes nothing it looks at.
+        serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).expect("ct-print emits JSON")
+    };
+    let json_events = run("--json-events");
+    let events = json_events.as_array().expect("--json-events is an array");
+    let full = run("--full");
+    drop(tmp_dir);
+
+    let mut call_args = std::collections::HashMap::new();
+    for e in full["events"].as_array().expect("events") {
+        if e["kind"] != "call_entry" {
+            continue;
+        }
+        let args: Vec<(String, serde_json::Value)> = e["args"]
+            .as_array()
+            .expect("call_entry args")
+            .iter()
+            .map(|a| {
+                (
+                    a["varname"].as_str().unwrap().to_string(),
+                    a["value"].clone(),
+                )
+            })
+            .collect();
+        call_args.insert(e["call_key"].as_u64().unwrap(), args);
+    }
+
+    // Each callee's entry line is the first step the helper reported after
+    // its `call` record: the recorder must make exactly that step the call's
+    // entry step. Derived from the fixture rather than restated.
+    let mut entry_line = std::collections::HashMap::new();
+    let mut pending: Option<String> = None;
+    for record in NESTED_CALLS_NDJSON.lines() {
+        let r: serde_json::Value = serde_json::from_str(record).expect("NDJSON record");
+        match r["type"].as_str() {
+            Some("call") => pending = Some(r["name"].as_str().unwrap().to_string()),
+            Some("step") => {
+                if let Some(name) = pending.take() {
+                    entry_line.insert(name, r["line"].as_i64().unwrap());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let rule = frame_attribution_violations(events, &call_args, &entry_line, 0);
+    assert!(
+        rule.calls_checked >= 3,
+        "vacuity guard: checked {} callee frames, want >= 3",
+        rule.calls_checked
+    );
+    assert!(
+        rule.args_checked >= 3,
+        "vacuity guard: checked {} call arguments, want >= 3 (outer p, middle x, inner a/b)",
+        rule.args_checked
+    );
+    assert!(
+        rule.line_violations.is_empty(),
+        "each callee's entry step must be its entry line in its own frame: {:#?}",
+        rule.line_violations
+    );
+    assert!(
+        rule.param_violations.is_empty(),
+        "each callee's arguments must be on its entry step and not on the caller's step: {:#?}",
+        rule.param_violations
+    );
+
+    // Control: the same predicate one step past every entry must reject
+    // every call's line and every argument-carrying call's params.
+    let control = frame_attribution_violations(events, &call_args, &entry_line, 1);
+    assert_eq!(
+        control.line_violations.len(),
+        rule.calls_checked,
+        "control: every call must fail the line rule one step past its entry; got {:#?}",
+        control.line_violations
+    );
+    let calls_with_args = call_args.values().filter(|a| !a.is_empty()).count();
+    assert_eq!(
+        control.param_violations.len(),
+        calls_with_args,
+        "control: every call with arguments must fail the param rule one step past its entry; \
+         got {:#?}",
+        control.param_violations
+    );
+}
+
 // --- control_flow_test.cdc ------------------------------------------------
 
 const CONTROL_FLOW_NDJSON: &str = include_str!("ndjson/control_flow_test.ndjson");
