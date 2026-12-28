@@ -584,6 +584,10 @@ fn stable_address_hash(s: &str) -> u64 {
 /// digits — those cases bubble up to the residual `Raw` fallback in
 /// `value_record`.
 ///
+/// The scaled payload is an `i128` so `UFix64.max` (`2^64 - 1`) and
+/// `Fix64.min` (`i64::MIN`) both survive: the former does not fit in
+/// `i64`, and the latter's magnitude is `2^63`.
+///
 /// Examples:
 ///
 /// * `parse_fixed_point_scaled("-1.5")` → `Some(-150_000_000)`
@@ -591,14 +595,14 @@ fn stable_address_hash(s: &str) -> u64 {
 /// * `parse_fixed_point_scaled("1.0")` → `Some(100_000_000)`
 /// * `parse_fixed_point_scaled("12.5")` → `Some(1_250_000_000)`
 /// * `parse_fixed_point_scaled("12")` → `Some(1_200_000_000)`
-fn parse_fixed_point_scaled(value: &str) -> Option<i64> {
+fn parse_fixed_point_scaled(value: &str) -> Option<i128> {
     let v = value.trim();
     let (sign, rest) = if let Some(stripped) = v.strip_prefix('-') {
-        (-1i64, stripped)
+        (-1i128, stripped)
     } else if let Some(stripped) = v.strip_prefix('+') {
-        (1i64, stripped)
+        (1i128, stripped)
     } else {
-        (1i64, v)
+        (1i128, v)
     };
     let (int_part, frac_part) = match rest.split_once('.') {
         Some((i, f)) => (i, f),
@@ -616,7 +620,7 @@ fn parse_fixed_point_scaled(value: &str) -> Option<i64> {
     if frac_part.len() > 8 {
         return None;
     }
-    let int_val: i64 = if int_part.is_empty() {
+    let int_val: i128 = if int_part.is_empty() {
         0
     } else {
         int_part.parse().ok()?
@@ -625,9 +629,32 @@ fn parse_fixed_point_scaled(value: &str) -> Option<i64> {
     while padded.len() < 8 {
         padded.push('0');
     }
-    let frac_val: i64 = padded.parse().ok()?;
+    let frac_val: i128 = padded.parse().ok()?;
     let magnitude = int_val.checked_mul(100_000_000)?.checked_add(frac_val)?;
     Some(sign * magnitude)
+}
+
+/// Encode an integer that may not fit in `i64`.
+///
+/// Values inside the signed 64-bit range stay `ValueRecord::Int`.
+/// Larger non-negative values that still fit in 64 bits become an
+/// 8-byte `ValueRecord::BigInt`, matching `Address`.  Anything wider
+/// uses the decimal `writeBigInt` path.
+fn integer_value_record(value: i128, type_id: TypeId) -> ValueRecord {
+    if value >= i64::MIN as i128 && value <= i64::MAX as i128 {
+        ValueRecord::Int {
+            i: value as i64,
+            type_id,
+        }
+    } else if value > i64::MAX as i128 && value <= u64::MAX as i128 {
+        ValueRecord::BigInt {
+            b: (value as u64).to_be_bytes().to_vec(),
+            negative: false,
+            type_id,
+        }
+    } else {
+        value_to_bigint(&value.to_string(), type_id)
+    }
 }
 
 /// Resolve the source path for a step event, dispatching on whether
@@ -2048,10 +2075,10 @@ impl CadenceTracer {
             // the exact decimal payload across the trace; the type-id
             // metadata (`Fix64` / `UFix64` lang_type) carries the
             // scaling factor implicitly.  Surface as
-            // `ValueRecord::Int` (matching the M2 numeric-width
-            // convention for typed leaves) so the decoder sees a
-            // typed scalar rather than the residual `Raw` fallback
-            // that fractional decimals previously hit.  Closes the
+            // `ValueRecord::Int` when the scaled payload fits in
+            // `i64`, and as `ValueRecord::BigInt` when a `UFix64`
+            // value does not, so the decoder sees a typed scalar
+            // rather than the residual `Raw` fallback.  Closes the
             // M9 known limitation that `Fix64` / `UFix64` fell back
             // to `Raw` (see the `emit:Transfer.amount` strict pin in
             // `test_events_emit_test_via_ct_print_full`).
@@ -2059,7 +2086,30 @@ impl CadenceTracer {
                 let type_id = self.ensure_type(TypeKind::Int, t);
                 let v = value.trim();
                 if let Some(scaled) = parse_fixed_point_scaled(v) {
-                    ValueRecord::Int { i: scaled, type_id }
+                    integer_value_record(scaled, type_id)
+                } else {
+                    ValueRecord::Raw {
+                        r: value.to_string(),
+                        type_id,
+                    }
+                }
+            }
+
+            // Unsigned 64-bit integers: keep `Int` when the value fits
+            // in `i64`, otherwise the same 8-byte `BigInt` form used
+            // for `Address` above `i64::MAX`.  Parsing as `i64` alone
+            // dropped `UInt64.max` / `Word64.max` to untyped `Raw`.
+            Some(t) if matches!(t, "UInt64" | "Word64") => {
+                let type_id = self.ensure_type(TypeKind::Int, t);
+                let v = value.trim();
+                if let Ok(i) = v.parse::<i64>() {
+                    ValueRecord::Int { i, type_id }
+                } else if let Ok(u) = v.parse::<u64>() {
+                    ValueRecord::BigInt {
+                        b: u.to_be_bytes().to_vec(),
+                        negative: false,
+                        type_id,
+                    }
                 } else {
                     ValueRecord::Raw {
                         r: value.to_string(),
@@ -2083,11 +2133,9 @@ impl CadenceTracer {
                         | "UInt8"
                         | "UInt16"
                         | "UInt32"
-                        | "UInt64"
                         | "Word8"
                         | "Word16"
                         | "Word32"
-                        | "Word64"
                 ) =>
             {
                 let type_id = self.ensure_type(TypeKind::Int, t);
