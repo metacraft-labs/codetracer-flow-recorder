@@ -108,7 +108,7 @@ meters computation differently.
 #### Convert a recorded trace to JSON
 
 ```bash
-ct print --json <out-dir>/trace.bin
+ct print --json <out-dir>/<program>.ct
 ```
 
 `ct print` is shipped with `codetracer-trace-format-nim` and is the
