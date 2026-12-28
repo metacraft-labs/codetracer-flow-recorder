@@ -562,28 +562,23 @@ fn test_recorded_trace_via_ct_print_json() {
 /// `CODETRACER_FLOW_RECORDER_OUT_DIR` must be honoured as a fallback
 /// for `--out-dir`.  Convention: `Recorder-CLI-Conventions.md` §5.
 ///
-/// The flow recorder shells out to the Go helper for live recording;
-/// to keep this test independent of the helper binary, we set
-/// `CODETRACER_FLOW_RECORDER_DISABLED=1` so the recorder validates
-/// inputs and resolves the output directory but skips emission.  The
-/// post-condition is that the recorder exits 0 — proving it accepted
-/// the env-var-supplied output directory without erroring on the
-/// missing `--out-dir` flag.
+/// Recording stays enabled so the test fails when the variable is
+/// ignored: an ignored fallback writes `./ct-traces/` under the
+/// process cwd, and the env-supplied directory stays empty.
 #[test]
 fn test_env_out_dir_used_when_flag_omitted() {
     let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let cwd = tmp_dir.path().join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
     let env_out_dir = tmp_dir.path().join("via-env");
     let source_path = test_programs_dir().join("flow_test.cdc");
 
     let output = Command::new(env!("CARGO_BIN_EXE_codetracer-flow-recorder"))
+        .current_dir(&cwd)
         .args(["record"])
         .arg(&source_path)
         .env("CODETRACER_FLOW_RECORDER_OUT_DIR", &env_out_dir)
-        // Disable recording so we don't depend on the Go helper.  We're
-        // verifying that the env-var fallback is honoured all the way
-        // through to a successful exit code; the actual writer
-        // invocation is exercised by the NDJSON tests above.
-        .env("CODETRACER_FLOW_RECORDER_DISABLED", "1")
+        .env_remove("CODETRACER_FLOW_RECORDER_DISABLED")
         .output()
         .expect("failed to run recorder");
 
@@ -593,18 +588,75 @@ fn test_env_out_dir_used_when_flag_omitted() {
          stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+
+    assert!(
+        env_out_dir.is_dir(),
+        "CODETRACER_FLOW_RECORDER_OUT_DIR must receive the recording; \
+         {:?} was not created. stderr: {}",
+        env_out_dir,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_valid_ct_file(&env_out_dir);
+    assert!(
+        !cwd.join("ct-traces").exists(),
+        "ignored CODETRACER_FLOW_RECORDER_OUT_DIR would write the default \
+         ./ct-traces under the process cwd; found {:?}",
+        cwd.join("ct-traces")
+    );
+}
+
+/// `--out-dir` wins over `CODETRACER_FLOW_RECORDER_OUT_DIR`.
+#[test]
+fn test_out_dir_flag_wins_over_env() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let env_out_dir = tmp_dir.path().join("via-env");
+    let flag_out_dir = tmp_dir.path().join("via-flag");
+    let source_path = test_programs_dir().join("flow_test.cdc");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_codetracer-flow-recorder"))
+        .args(["record"])
+        .arg(&source_path)
+        .args(["--out-dir"])
+        .arg(&flag_out_dir)
+        .env("CODETRACER_FLOW_RECORDER_OUT_DIR", &env_out_dir)
+        .env_remove("CODETRACER_FLOW_RECORDER_DISABLED")
+        .output()
+        .expect("failed to run recorder");
+
+    assert!(
+        output.status.success(),
+        "recorder should succeed when --out-dir and CODETRACER_FLOW_RECORDER_OUT_DIR \
+         are both set; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert_valid_ct_file(&flag_out_dir);
+    let env_ct_files = if env_out_dir.exists() {
+        ct_files_in(&env_out_dir)
+    } else {
+        Vec::new()
+    };
+    assert!(
+        env_ct_files.is_empty(),
+        "--out-dir must win over CODETRACER_FLOW_RECORDER_OUT_DIR; \
+         env dir {:?} contains {:?}",
+        env_out_dir,
+        env_ct_files
+    );
 }
 
 /// `CODETRACER_FLOW_RECORDER_DISABLED=1` must skip recording entirely.
-/// The recorder process should still exit 0; no `.ct` file should be
-/// written.
+/// The recorder process should still exit 0 and write nothing.
 #[test]
 fn test_env_disabled_skips_recording() {
     let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let cwd = tmp_dir.path().join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
     let out_dir = tmp_dir.path().join("should-stay-empty");
     let source_path = test_programs_dir().join("flow_test.cdc");
 
     let output = Command::new(env!("CARGO_BIN_EXE_codetracer-flow-recorder"))
+        .current_dir(&cwd)
         .args(["record"])
         .arg(&source_path)
         .args(["--out-dir"])
@@ -619,12 +671,17 @@ fn test_env_disabled_skips_recording() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // No .ct file should have been written.
     assert!(
-        !out_dir.exists() || ct_files_in(&out_dir).is_empty(),
-        "no .ct container should be written when CODETRACER_FLOW_RECORDER_DISABLED=1; \
-         got files in {:?}",
+        !out_dir.exists(),
+        "CODETRACER_FLOW_RECORDER_DISABLED=1 must write nothing; \
+         output dir {:?} was created",
         out_dir
+    );
+    assert!(
+        !cwd.join("ct-traces").exists(),
+        "CODETRACER_FLOW_RECORDER_DISABLED=1 must write nothing; \
+         default ./ct-traces appeared under {:?}",
+        cwd
     );
 }
 
@@ -3085,6 +3142,212 @@ fn test_numeric_widths_test_via_ct_print_full() {
 
     // ----- Returns ---------------------------------------------------
     assert_eq!(observed_int_returns(&doc), vec![Some(1), Some(1), None]);
+}
+
+// --- wide_values_test.cdc -------------------------------------------------
+
+const WIDE_VALUES_NDJSON: &str = include_str!("ndjson/wide_values_test.ndjson");
+
+/// First decoded occurrence of `name` among step variables.
+fn first_step_var(doc: &serde_json::Value, name: &str) -> serde_json::Value {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
+        .find(|v| v["varname"] == name)
+        .unwrap_or_else(|| panic!("step variable `{name}` missing from decoded recording"))
+}
+
+fn assert_typed_int(doc: &serde_json::Value, name: &str, type_name: &str, expected: i64) {
+    let var = first_step_var(doc, name);
+    assert_eq!(
+        var["type_name"].as_str(),
+        Some(type_name),
+        "{name} must keep Cadence type {type_name}; got {var}"
+    );
+    assert_eq!(
+        var["value"]["kind"].as_str(),
+        Some("Int"),
+        "{name} fits in i64 and must decode as ValueRecord::Int; got {}",
+        var["value"]
+    );
+    assert_eq!(
+        var["value"]["i"].as_i64(),
+        Some(expected),
+        "{name} must keep its exact scaled/integer value; got {}",
+        var["value"]
+    );
+}
+
+fn assert_typed_bigint(
+    doc: &serde_json::Value,
+    name: &str,
+    type_name: &str,
+    negative: bool,
+    b_hex: &str,
+) {
+    let var = first_step_var(doc, name);
+    assert_eq!(
+        var["type_name"].as_str(),
+        Some(type_name),
+        "{name} must keep Cadence type {type_name}; got {var}"
+    );
+    assert_eq!(
+        var["value"]["kind"].as_str(),
+        Some("BigInt"),
+        "{name} must decode as ValueRecord::BigInt; got {}",
+        var["value"]
+    );
+    assert_eq!(
+        var["value"]["negative"].as_bool(),
+        Some(negative),
+        "{name} sign; got {}",
+        var["value"]
+    );
+    assert_eq!(
+        var["value"]["b_hex"].as_str(),
+        Some(b_hex),
+        "{name} must keep its exact magnitude; got {}",
+        var["value"]
+    );
+}
+
+/// Pin every 64-bit / fixed-point limit and the wider integer types.
+///
+/// Values that fit in `i64` stay `ValueRecord::Int`.  `UInt64` /
+/// `Word64` / `UFix64` values whose integer or scaled payload does
+/// not fit become `ValueRecord::BigInt`, matching `Address`.
+/// `Fix64.min` is `i64::MIN` after 1e8 scaling.  Wider integers keep
+/// the recorder's existing `BigInt` form at `i64::MAX + 1` and at
+/// each type's limit.
+fn assert_wide_values(doc: &serde_json::Value) {
+    assert_typed_int(doc, "u64_i64_max", "UInt64", 9223372036854775807);
+    assert_typed_bigint(doc, "u64_beyond", "UInt64", false, "8000000000000000");
+    assert_typed_bigint(doc, "u64_max", "UInt64", false, "ffffffffffffffff");
+    assert_typed_bigint(doc, "word64_beyond", "Word64", false, "8000000000000000");
+    assert_typed_bigint(doc, "word64_max", "Word64", false, "ffffffffffffffff");
+
+    assert_typed_int(doc, "ufix_fits", "UFix64", 100_000_000);
+    assert_typed_bigint(doc, "ufix_big", "UFix64", false, "8ac7230489e80000");
+    assert_typed_bigint(doc, "ufix_max", "UFix64", false, "ffffffffffffffff");
+    assert_typed_int(doc, "fix_min", "Fix64", i64::MIN);
+    assert_typed_int(doc, "fix_max", "Fix64", i64::MAX);
+
+    assert_typed_bigint(doc, "i128_beyond", "Int128", false, "8000000000000000");
+    assert_typed_bigint(
+        doc,
+        "i128_max",
+        "Int128",
+        false,
+        "7fffffffffffffffffffffffffffffff",
+    );
+    assert_typed_bigint(
+        doc,
+        "i128_min",
+        "Int128",
+        true,
+        "80000000000000000000000000000000",
+    );
+    assert_typed_bigint(doc, "u128_beyond", "UInt128", false, "8000000000000000");
+    assert_typed_bigint(
+        doc,
+        "u128_max",
+        "UInt128",
+        false,
+        "ffffffffffffffffffffffffffffffff",
+    );
+    assert_typed_bigint(doc, "i256_beyond", "Int256", false, "8000000000000000");
+    assert_typed_bigint(
+        doc,
+        "i256_max",
+        "Int256",
+        false,
+        "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    );
+    assert_typed_bigint(
+        doc,
+        "i256_min",
+        "Int256",
+        true,
+        "8000000000000000000000000000000000000000000000000000000000000000",
+    );
+    assert_typed_bigint(doc, "u256_beyond", "UInt256", false, "8000000000000000");
+    assert_typed_bigint(
+        doc,
+        "u256_max",
+        "UInt256",
+        false,
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    );
+    assert_typed_bigint(doc, "word128_beyond", "Word128", false, "8000000000000000");
+    assert_typed_bigint(
+        doc,
+        "word128_max",
+        "Word128",
+        false,
+        "ffffffffffffffffffffffffffffffff",
+    );
+    assert_typed_bigint(doc, "word256_beyond", "Word256", false, "8000000000000000");
+    assert_typed_bigint(
+        doc,
+        "word256_max",
+        "Word256",
+        false,
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    );
+}
+
+#[test]
+fn test_wide_values_via_ct_print_full() {
+    let Some((doc, source_path)) = record_and_dump_full(
+        "test_wide_values_via_ct_print_full",
+        "wide_values_test.cdc",
+        WIDE_VALUES_NDJSON,
+    ) else {
+        return;
+    };
+
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_wide_values(&doc);
+}
+
+#[test]
+fn test_wide_values_live_recording_via_ct_print_full() {
+    let Some(ct_print) = ct_print_or_skip("test_wide_values_live_recording_via_ct_print_full")
+    else {
+        return;
+    };
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let source_path = test_programs_dir().join("wide_values_test.cdc");
+    run_tracer_on_file(&source_path, &out_dir);
+
+    let ct_files = ct_files_in(&out_dir);
+    assert_eq!(ct_files.len(), 1, "expected one .ct container");
+    assert_eq!(
+        ct_files[0].file_name().and_then(|n| n.to_str()),
+        Some("wide_values_test.ct"),
+        "recorder writes <program>.ct; got {:?}",
+        ct_files[0]
+    );
+
+    let output = Command::new(&ct_print)
+        .args(["--full", "--strip-paths"])
+        .arg(&ct_files[0])
+        .output()
+        .expect("failed to run ct-print --full");
+    assert!(
+        output.status.success(),
+        "ct-print --full should succeed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("ct-print --full should emit valid JSON");
+    assert_wide_values(&doc);
 }
 
 // --- address_literals_test.cdc --------------------------------------------
