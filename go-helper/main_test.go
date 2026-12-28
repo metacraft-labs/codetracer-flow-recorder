@@ -293,6 +293,21 @@ access(all) fun main(): Int {
 	if factCalls != 3 {
 		t.Errorf("fact(3) produced %d fact calls, want 3 (one per interpreter invocation)", factCalls)
 	}
+	var returns []string
+	for _, ev := range events {
+		if ev.Type == "return" {
+			returns = append(returns, ev.Value)
+		}
+	}
+	want := []string{"1", "2", "6", "6"}
+	if len(returns) != len(want) {
+		t.Fatalf("fact(3) returns = %v, want %v", returns, want)
+	}
+	for i, value := range want {
+		if returns[i] != value {
+			t.Errorf("fact(3) return[%d] = %q, want %q", i, returns[i], value)
+		}
+	}
 }
 
 func TestLiveHelperOneLineFunctionIsKnown(t *testing.T) {
@@ -314,6 +329,38 @@ access(all) fun main(): Int {
 	}
 	if !sawAdd {
 		t.Errorf("expected a call event for one-line function add; events=%+v", events)
+	}
+	var returns []liveEvent
+	for _, ev := range events {
+		if ev.Type == "return" {
+			returns = append(returns, ev)
+		}
+	}
+	if len(returns) < 1 || returns[0].Value != "2" {
+		t.Errorf("one-line add must return 2 on its own return event; returns=%+v", returns)
+	}
+}
+
+func TestLiveHelperUInt64LiteralReturnType(t *testing.T) {
+	path := filepath.Join("..", "test-programs", "cadence", "scripts_test.cdc")
+	events, err := collectTraceFile(t, path)
+	if err != nil {
+		t.Fatalf("scripts_test recording failed: %v", err)
+	}
+	var returns []liveEvent
+	for _, ev := range events {
+		if ev.Type == "return" {
+			returns = append(returns, ev)
+		}
+	}
+	if len(returns) < 2 {
+		t.Fatalf("expected floor_price and main returns; events=%+v", events)
+	}
+	if returns[0].Value != "12345" || returns[0].CadenceType != "UInt64" {
+		t.Errorf("floor_price return = %+v, want value 12345 type UInt64 (prepared scripts_test.ndjson)", returns[0])
+	}
+	if returns[1].Value != "12345" || returns[1].CadenceType != "UInt64" {
+		t.Errorf("main return = %+v, want value 12345 type UInt64", returns[1])
 	}
 }
 

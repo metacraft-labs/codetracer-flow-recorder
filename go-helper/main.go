@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,6 +91,14 @@ type funcSpan struct {
 	name       string
 	params     []string
 	access     string
+	returnType string
+}
+
+func returnTypeName(fn *ast.FunctionDeclaration) string {
+	if fn == nil || fn.ReturnTypeAnnotation == nil || fn.ReturnTypeAnnotation.Type == nil {
+		return ""
+	}
+	return fn.ReturnTypeAnnotation.Type.String()
 }
 
 // parseFunctionSignature extracts the function name and formal parameter names
@@ -175,11 +184,12 @@ func indexFunctions(program *ast.Program) []funcSpan {
 			return
 		}
 		spans = append(spans, funcSpan{
-			start:  fn.StartPos,
-			end:    fn.EndPosition(nil),
-			name:   prefix + name,
-			params: paramNames(fn),
-			access: accessName(fn.Access),
+			start:      fn.StartPos,
+			end:        fn.EndPosition(nil),
+			name:       prefix + name,
+			params:     paramNames(fn),
+			access:     accessName(fn.Access),
+			returnType: returnTypeName(fn),
 		})
 	}
 	addSpecial := func(prefix string, special *ast.SpecialFunctionDeclaration) {
@@ -192,11 +202,12 @@ func indexFunctions(program *ast.Program) []funcSpan {
 			name = special.Kind.Keywords()
 		}
 		spans = append(spans, funcSpan{
-			start:  fn.StartPos,
-			end:    fn.EndPosition(nil),
-			name:   prefix + name,
-			params: paramNames(fn),
-			access: accessName(fn.Access),
+			start:      fn.StartPos,
+			end:        fn.EndPosition(nil),
+			name:       prefix + name,
+			params:     paramNames(fn),
+			access:     accessName(fn.Access),
+			returnType: returnTypeName(fn),
 		})
 	}
 	visitMembers = func(prefix string, members *ast.Members) {
@@ -770,12 +781,23 @@ transaction {
 	return nil
 }
 
+type capturedValue struct {
+	value string
+	typ   string
+}
+
 type frame struct {
-	name     string
-	retValue string
-	retType  string
-	hasRet   bool
-	seen     map[string]string
+	name          string
+	retValue      string
+	retType       string
+	retTypeHint   string
+	hasRet        bool
+	returning     bool
+	retExpr       ast.Expression
+	locals        map[string]capturedValue
+	nestedReturns []capturedValue
+	nestedIdx     int
+	seen          map[string]string
 }
 
 type statementTracer struct {
@@ -839,7 +861,21 @@ func (t *statementTracer) popFrame() {
 	}
 	fr := t.frames[len(t.frames)-1]
 	t.frames = t.frames[:len(t.frames)-1]
+	if !fr.hasRet && fr.returning {
+		if captured, ok := evalDeferred(fr.retExpr, &fr); ok {
+			fr.hasRet = true
+			fr.retValue = captured.value
+			fr.retType = captured.typ
+		}
+	}
+	if fr.hasRet && fr.retTypeHint != "" && fr.retTypeHint != "Void" && (fr.retType == "" || fr.retType == "Int") {
+		fr.retType = fr.retTypeHint
+	}
 	t.emitReturn(fr)
+	if fr.hasRet && len(t.frames) > 0 && t.frames[len(t.frames)-1].returning {
+		parent := &t.frames[len(t.frames)-1]
+		parent.nestedReturns = append(parent.nestedReturns, capturedValue{value: fr.retValue, typ: fr.retType})
+	}
 }
 
 func (t *statementTracer) syncFrames(inter *interpreter.Interpreter, name string, span *funcSpan, activation *interpreter.VariableActivation) {
@@ -885,45 +921,296 @@ func (t *statementTracer) syncFrames(inter *interpreter.Interpreter, name string
 	}
 }
 
-func captureReturn(stmt ast.Statement, inter *interpreter.Interpreter, fr *frame) {
+func snapshotLocals(activation *interpreter.VariableActivation, inter *interpreter.Interpreter) map[string]capturedValue {
+	locals := map[string]capturedValue{}
+	if activation == nil || inter == nil {
+		return locals
+	}
+	for name, variable := range activation.FunctionValues() {
+		val := variable.GetValue(inter)
+		valueStr, typeStr, ok := safeFormatValueAndType(val, inter)
+		if !ok || valueStr == "<uninitialized>" {
+			continue
+		}
+		locals[name] = capturedValue{value: valueStr, typ: typeStr}
+	}
+	return locals
+}
+
+func containsInvocation(expr ast.Expression) bool {
+	switch e := expr.(type) {
+	case nil:
+		return false
+	case *ast.InvocationExpression:
+		return true
+	case *ast.MemberExpression:
+		return containsInvocation(e.Expression)
+	case *ast.BinaryExpression:
+		return containsInvocation(e.Left) || containsInvocation(e.Right)
+	case *ast.UnaryExpression:
+		return containsInvocation(e.Expression)
+	case *ast.CastingExpression:
+		return containsInvocation(e.Expression)
+	case *ast.IndexExpression:
+		return containsInvocation(e.TargetExpression) || containsInvocation(e.IndexingExpression)
+	default:
+		return false
+	}
+}
+
+func liveValue(expr ast.Expression, inter *interpreter.Interpreter) interpreter.Value {
+	if expr == nil || inter == nil {
+		return nil
+	}
+	switch e := expr.(type) {
+	case *ast.IdentifierExpression:
+		variable := inter.FindVariable(e.Identifier.Identifier)
+		if variable == nil {
+			return nil
+		}
+		return variable.GetValue(inter)
+	case *ast.MemberExpression:
+		recv := liveValue(e.Expression, inter)
+		composite, ok := recv.(*interpreter.CompositeValue)
+		if !ok || composite == nil {
+			return nil
+		}
+		return composite.GetMember(inter, interpreter.EmptyLocationRange, e.Identifier.Identifier)
+	default:
+		return nil
+	}
+}
+
+func integerLiteral(expr *ast.IntegerExpression) (string, bool) {
+	if expr == nil {
+		return "", false
+	}
+	if expr.Value != nil {
+		return expr.Value.String(), true
+	}
+	if len(expr.PositiveLiteral) > 0 {
+		return string(expr.PositiveLiteral), true
+	}
+	return "", false
+}
+
+func parseCapturedInt(v capturedValue) (*big.Int, bool) {
+	n := new(big.Int)
+	if _, ok := n.SetString(v.value, 10); !ok {
+		return nil, false
+	}
+	return n, true
+}
+
+func applyBinary(op ast.Operation, left, right capturedValue) (capturedValue, bool) {
+	if a, okA := parseCapturedInt(left); okA {
+		if b, okB := parseCapturedInt(right); okB {
+			out := new(big.Int)
+			switch op {
+			case ast.OperationPlus:
+				out.Add(a, b)
+			case ast.OperationMinus:
+				out.Sub(a, b)
+			case ast.OperationMul:
+				out.Mul(a, b)
+			case ast.OperationDiv:
+				if b.Sign() == 0 {
+					return capturedValue{}, false
+				}
+				out.Quo(a, b)
+			case ast.OperationMod:
+				if b.Sign() == 0 {
+					return capturedValue{}, false
+				}
+				out.Rem(a, b)
+			case ast.OperationEqual:
+				return capturedValue{value: fmt.Sprintf("%t", a.Cmp(b) == 0), typ: "Bool"}, true
+			case ast.OperationNotEqual:
+				return capturedValue{value: fmt.Sprintf("%t", a.Cmp(b) != 0), typ: "Bool"}, true
+			case ast.OperationLess:
+				return capturedValue{value: fmt.Sprintf("%t", a.Cmp(b) < 0), typ: "Bool"}, true
+			case ast.OperationGreater:
+				return capturedValue{value: fmt.Sprintf("%t", a.Cmp(b) > 0), typ: "Bool"}, true
+			case ast.OperationLessEqual:
+				return capturedValue{value: fmt.Sprintf("%t", a.Cmp(b) <= 0), typ: "Bool"}, true
+			case ast.OperationGreaterEqual:
+				return capturedValue{value: fmt.Sprintf("%t", a.Cmp(b) >= 0), typ: "Bool"}, true
+			default:
+				return capturedValue{}, false
+			}
+			typ := left.typ
+			if typ == "" {
+				typ = "Int"
+			}
+			return capturedValue{value: out.String(), typ: typ}, true
+		}
+	}
+	switch op {
+	case ast.OperationEqual:
+		return capturedValue{value: fmt.Sprintf("%t", left.value == right.value), typ: "Bool"}, true
+	case ast.OperationNotEqual:
+		return capturedValue{value: fmt.Sprintf("%t", left.value != right.value), typ: "Bool"}, true
+	case ast.OperationPlus:
+		if left.typ == "String" || right.typ == "String" {
+			return capturedValue{value: left.value + right.value, typ: "String"}, true
+		}
+	}
+	return capturedValue{}, false
+}
+
+func evalLive(expr ast.Expression, inter *interpreter.Interpreter, typeHint string) (capturedValue, bool) {
+	if expr == nil {
+		return capturedValue{typ: "Void"}, true
+	}
+	if val := liveValue(expr, inter); val != nil {
+		valueStr, typeStr, ok := safeFormatValueAndType(val, inter)
+		if ok && valueStr != "<uninitialized>" {
+			return capturedValue{value: valueStr, typ: typeStr}, true
+		}
+	}
+	switch e := expr.(type) {
+	case *ast.IntegerExpression:
+		lit, ok := integerLiteral(e)
+		if !ok {
+			return capturedValue{}, false
+		}
+		typ := "Int"
+		if typeHint != "" && typeHint != "Void" {
+			typ = typeHint
+		}
+		return capturedValue{value: lit, typ: typ}, true
+	case *ast.StringExpression:
+		return capturedValue{value: e.Value, typ: "String"}, true
+	case *ast.BoolExpression:
+		return capturedValue{value: fmt.Sprintf("%t", e.Value), typ: "Bool"}, true
+	case *ast.UnaryExpression:
+		inner, ok := evalLive(e.Expression, inter, typeHint)
+		if !ok {
+			return capturedValue{}, false
+		}
+		if e.Operation == ast.OperationNegate {
+			n, ok := parseCapturedInt(inner)
+			if !ok {
+				return capturedValue{}, false
+			}
+			n.Neg(n)
+			return capturedValue{value: n.String(), typ: inner.typ}, true
+		}
+		return capturedValue{}, false
+	case *ast.BinaryExpression:
+		left, ok := evalLive(e.Left, inter, "")
+		if !ok {
+			return capturedValue{}, false
+		}
+		right, ok := evalLive(e.Right, inter, "")
+		if !ok {
+			return capturedValue{}, false
+		}
+		return applyBinary(e.Operation, left, right)
+	case *ast.CastingExpression:
+		return evalLive(e.Expression, inter, typeHint)
+	default:
+		return capturedValue{}, false
+	}
+}
+
+func evalDeferred(expr ast.Expression, fr *frame) (capturedValue, bool) {
+	if fr == nil {
+		return capturedValue{}, false
+	}
+	if expr == nil {
+		return capturedValue{typ: "Void"}, true
+	}
+	switch e := expr.(type) {
+	case *ast.IdentifierExpression:
+		captured, ok := fr.locals[e.Identifier.Identifier]
+		return captured, ok
+	case *ast.IntegerExpression:
+		lit, ok := integerLiteral(e)
+		if !ok {
+			return capturedValue{}, false
+		}
+		typ := "Int"
+		if fr.retTypeHint != "" && fr.retTypeHint != "Void" {
+			typ = fr.retTypeHint
+		}
+		return capturedValue{value: lit, typ: typ}, true
+	case *ast.StringExpression:
+		return capturedValue{value: e.Value, typ: "String"}, true
+	case *ast.BoolExpression:
+		return capturedValue{value: fmt.Sprintf("%t", e.Value), typ: "Bool"}, true
+	case *ast.UnaryExpression:
+		inner, ok := evalDeferred(e.Expression, fr)
+		if !ok {
+			return capturedValue{}, false
+		}
+		if e.Operation == ast.OperationNegate {
+			n, ok := parseCapturedInt(inner)
+			if !ok {
+				return capturedValue{}, false
+			}
+			n.Neg(n)
+			return capturedValue{value: n.String(), typ: inner.typ}, true
+		}
+		return capturedValue{}, false
+	case *ast.BinaryExpression:
+		left, ok := evalDeferred(e.Left, fr)
+		if !ok {
+			return capturedValue{}, false
+		}
+		right, ok := evalDeferred(e.Right, fr)
+		if !ok {
+			return capturedValue{}, false
+		}
+		return applyBinary(e.Operation, left, right)
+	case *ast.InvocationExpression:
+		if _, ok := evalDeferred(e.InvokedExpression, fr); e.InvokedExpression != nil && containsInvocation(e.InvokedExpression) && !ok {
+			return capturedValue{}, false
+		}
+		for _, arg := range e.Arguments {
+			if arg.Expression != nil {
+				_, _ = evalDeferred(arg.Expression, fr)
+			}
+		}
+		if fr.nestedIdx >= len(fr.nestedReturns) {
+			return capturedValue{}, false
+		}
+		captured := fr.nestedReturns[fr.nestedIdx]
+		fr.nestedIdx++
+		return captured, true
+	case *ast.MemberExpression:
+		return evalDeferred(e.Expression, fr)
+	case *ast.CastingExpression:
+		return evalDeferred(e.Expression, fr)
+	default:
+		return capturedValue{}, false
+	}
+}
+
+func beginReturn(stmt ast.Statement, inter *interpreter.Interpreter, activation *interpreter.VariableActivation, span *funcSpan, fr *frame) {
 	ret, ok := stmt.(*ast.ReturnStatement)
 	if !ok || fr == nil {
 		return
 	}
+	fr.returning = true
+	fr.retExpr = ret.Expression
+	if span != nil {
+		fr.retTypeHint = span.returnType
+	}
+	fr.locals = snapshotLocals(activation, inter)
 	if ret.Expression == nil {
 		fr.hasRet = true
 		fr.retValue = ""
 		fr.retType = "Void"
 		return
 	}
-	switch expr := ret.Expression.(type) {
-	case *ast.IdentifierExpression:
-		variable := inter.FindVariable(expr.Identifier.Identifier)
-		if variable == nil {
-			return
-		}
-		val := variable.GetValue(inter)
-		valueStr, typeStr, ok := safeFormatValueAndType(val, inter)
-		if !ok || valueStr == "<uninitialized>" {
-			return
-		}
+	if containsInvocation(ret.Expression) {
+		return
+	}
+	if captured, ok := evalLive(ret.Expression, inter, fr.retTypeHint); ok {
 		fr.hasRet = true
-		fr.retValue = valueStr
-		fr.retType = typeStr
-	case *ast.IntegerExpression:
-		if expr.Value != nil {
-			fr.hasRet = true
-			fr.retValue = expr.Value.String()
-			fr.retType = "Int"
-		} else if len(expr.PositiveLiteral) > 0 {
-			fr.hasRet = true
-			fr.retValue = string(expr.PositiveLiteral)
-			fr.retType = "Int"
-		}
-	case *ast.StringExpression:
-		fr.hasRet = true
-		fr.retValue = expr.Value
-		fr.retType = "String"
+		fr.retValue = captured.value
+		fr.retType = captured.typ
 	}
 }
 
@@ -1168,16 +1455,7 @@ func executeAndTrace(source []byte) (err error) {
 		case stop = <-stops:
 		case result := <-resultCh:
 			for len(tracer.frames) > 0 {
-				fr := tracer.frames[len(tracer.frames)-1]
-				tracer.frames = tracer.frames[:len(tracer.frames)-1]
-				if !fr.hasRet && result.value != nil && result.err == nil {
-					fr.hasRet = true
-					fr.retValue = stripScriptLocationPrefix(fmt.Sprintf("%v", result.value))
-					if fr.retType == "" {
-						fr.retType = "Int"
-					}
-				}
-				tracer.emitReturn(fr)
+				tracer.popFrame()
 			}
 			return result.err
 		}
@@ -1196,7 +1474,7 @@ func executeAndTrace(source []byte) (err error) {
 		})
 
 		if len(tracer.frames) > 0 {
-			captureReturn(stop.Statement, stop.Interpreter, &tracer.frames[len(tracer.frames)-1])
+			beginReturn(stop.Statement, stop.Interpreter, activation, span, &tracer.frames[len(tracer.frames)-1])
 		}
 		tracer.emitNewVariables(activation, stop.Interpreter)
 
