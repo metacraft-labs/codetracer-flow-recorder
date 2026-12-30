@@ -734,9 +734,17 @@ const DEFAULT_HELPER_BIN: &str = "cadence-trace-helper";
 /// Environment variable to override the Go helper binary path.
 const HELPER_BIN_ENV: &str = "CADENCE_HELPER_BIN";
 
+/// Outcome of one helper invocation. A failed Cadence script still produces
+/// the events recorded up to the failure; `failure` is set when the helper
+/// exits non-zero or the stream contains an `error` event.
+pub struct HelperRun {
+    pub events: Vec<TraceEvent>,
+    pub failure: Option<String>,
+}
+
 /// Run the Go helper binary on a Cadence source file and return the parsed
 /// NDJSON trace events.
-pub fn run_go_helper(source_path: &Path) -> Result<Vec<TraceEvent>> {
+pub fn run_go_helper(source_path: &Path) -> Result<HelperRun> {
     let helper_bin = std::env::var(HELPER_BIN_ENV).unwrap_or_else(|_| {
         // Fall back to the binary built by build.rs (if available).
         option_env!("CADENCE_HELPER_BIN_BUILT")
@@ -757,20 +765,45 @@ pub fn run_go_helper(source_path: &Path) -> Result<Vec<TraceEvent>> {
             )
         })?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(eyre!(
+    let stdout =
+        String::from_utf8(output.stdout).with_context(|| "Go helper produced non-UTF-8 output")?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    let events = match parse_ndjson(&stdout) {
+        Ok(events) => events,
+        Err(err) => {
+            if !output.status.success() {
+                return Err(eyre!(
+                    "Cadence helper '{}' exited with status {}: {}",
+                    helper_bin,
+                    output.status,
+                    stderr.trim()
+                ));
+            }
+            return Err(err);
+        }
+    };
+
+    let saw_error = events
+        .iter()
+        .any(|event| matches!(event, TraceEvent::Error { .. }));
+    let failure = if !output.status.success() {
+        Some(format!(
             "Cadence helper '{}' exited with status {}: {}",
             helper_bin,
             output.status,
             stderr.trim()
-        ));
-    }
+        ))
+    } else if saw_error {
+        Some(format!(
+            "Cadence helper '{}' emitted an error event and exited with status 0",
+            helper_bin
+        ))
+    } else {
+        None
+    };
 
-    let stdout =
-        String::from_utf8(output.stdout).with_context(|| "Go helper produced non-UTF-8 output")?;
-
-    parse_ndjson(&stdout)
+    Ok(HelperRun { events, failure })
 }
 
 // ---------------------------------------------------------------------------
@@ -976,7 +1009,8 @@ impl CadenceTracer {
         let format = TraceEventsFileFormat::Ctfs;
 
         // -- 1. Run the Go helper --
-        let events = run_go_helper(source_path)?;
+        let helper = run_go_helper(source_path)?;
+        let events = helper.events;
 
         eprintln!("Got {} trace events from Go helper", events.len());
 
@@ -1055,6 +1089,15 @@ impl CadenceTracer {
             .write_meta_dat("codetracer-flow-recorder")
             .map_err(|e| eyre!("{e}"))?;
         tracer.writer.close().map_err(|e| eyre!("{e}"))?;
+
+        // Keep the recording of a failed script (the error is in the trace),
+        // but do not report success. The JS recorder mirrors the target's
+        // non-zero exit the same way: the trace is written, and the recorder
+        // itself exits non-zero so callers do not treat a failed program as a
+        // successful recording.
+        if let Some(failure) = helper.failure {
+            return Err(eyre!("{failure}"));
+        }
 
         Ok(())
     }

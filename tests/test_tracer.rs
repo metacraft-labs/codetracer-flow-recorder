@@ -736,30 +736,183 @@ fn test_go_helper_compile_and_run() {
     assert_valid_ct_file(&out_dir);
 }
 
-#[test]
-// Go helper binary auto-built by build.rs (CADENCE_HELPER_BIN_BUILT env). No #[ignore] needed.
-fn test_go_helper_compute_value() {
-    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+fn record_live_and_dump_full(test_name: &str, program: &str) -> Option<serde_json::Value> {
+    let ct_print = ct_print_or_skip(test_name)?;
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
     let out_dir = tmp_dir.path().join("traces");
     std::fs::create_dir_all(&out_dir).unwrap();
 
-    let source_path = test_programs_dir().join("flow_test.cdc");
+    let source_path = test_programs_dir().join(program);
     run_tracer_on_file(&source_path, &out_dir);
 
-    assert_valid_ct_file(&out_dir);
+    let ct_files = ct_files_in(&out_dir);
+    assert!(
+        !ct_files.is_empty(),
+        "expected a .ct container in {:?}",
+        out_dir
+    );
+
+    let output = Command::new(&ct_print)
+        .args(["--full", "--strip-paths"])
+        .arg(&ct_files[0])
+        .output()
+        .expect("failed to run ct-print --full");
+
+    assert!(
+        output.status.success(),
+        "ct-print --full should succeed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let doc: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("ct-print --full should emit valid JSON");
+    drop(tmp_dir);
+    Some(doc)
+}
+
+#[test]
+// Go helper binary auto-built by build.rs (CADENCE_HELPER_BIN_BUILT env). No #[ignore] needed.
+fn test_go_helper_compute_value() {
+    let Some(doc) = record_live_and_dump_full("test_go_helper_compute_value", "flow_test.cdc")
+    else {
+        return;
+    };
+
+    // Same return-value pin as the prepared `flow_test_ndjson` stream:
+    // compute() yields 94 and main() returns that value.
+    assert_eq!(
+        observed_int_returns(&doc),
+        vec![Some(94), Some(94), None],
+        "live helper must attach 94 to compute and main, matching the prepared NDJSON"
+    );
 }
 
 #[test]
 // Go helper binary auto-built by build.rs (CADENCE_HELPER_BIN_BUILT env). No #[ignore] needed.
 fn test_go_helper_variable_values() {
-    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let Some(doc) = record_live_and_dump_full("test_go_helper_variable_values", "flow_test.cdc")
+    else {
+        return;
+    };
+
+    // Same bindings as `flow_test_ndjson` / `test_recorded_trace_via_ct_print_json`.
+    let expected: Vec<(String, i64)> = vec![
+        ("a".into(), 10),
+        ("b".into(), 32),
+        ("sum_val".into(), 42),
+        ("doubled".into(), 84),
+        ("final_result".into(), 94),
+    ];
+    assert_eq!(
+        observed_int_var_sequence(&doc, &["a", "b", "sum_val", "doubled", "final_result"]),
+        expected,
+        "live helper must emit the prepared flow_test variable values"
+    );
+}
+
+#[test]
+fn test_go_helper_nested_calls_return_values() {
+    let Some(doc) = record_live_and_dump_full(
+        "test_go_helper_nested_calls_return_values",
+        "nested_calls_test.cdc",
+    ) else {
+        return;
+    };
+
+    assert_eq!(
+        observed_int_returns(&doc),
+        vec![Some(13), Some(13), Some(113), Some(113), Some(113), None],
+        "live nested_calls_test returns must match tests/ndjson/nested_calls_test.ndjson"
+    );
+}
+
+#[test]
+fn test_go_helper_scripts_test_import() {
+    let Some(doc) =
+        record_live_and_dump_full("test_go_helper_scripts_test_import", "scripts_test.cdc")
+    else {
+        return;
+    };
+
+    let functions: Vec<&str> = doc["functions"]
+        .as_array()
+        .expect("functions array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        functions.contains(&"MarketContract.floor_price"),
+        "live scripts_test.cdc must resolve the sibling import; functions={functions:?}"
+    );
+    assert_eq!(
+        observed_int_returns(&doc),
+        vec![Some(12345), Some(12345), None],
+        "live scripts_test returns must match tests/ndjson/scripts_test.ndjson"
+    );
+}
+
+#[test]
+fn test_go_helper_failed_script_keeps_trace_and_fails() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let source_path = tmp_dir.path().join("panic.cdc");
+    std::fs::write(
+        &source_path,
+        "access(all) fun main(): Int {\n    panic(\"boom\")\n}\n",
+    )
+    .unwrap();
     let out_dir = tmp_dir.path().join("traces");
-    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_codetracer-flow-recorder"))
+        .args(["record"])
+        .arg(&source_path)
+        .args(["--out-dir"])
+        .arg(&out_dir)
+        .output()
+        .expect("failed to run");
+
+    assert!(
+        !output.status.success(),
+        "record of a panicking script must not exit 0; stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_valid_ct_file(&out_dir);
+}
+
+#[test]
+fn test_recorder_fails_when_helper_emits_error_and_exits_zero() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let helper = tmp_dir.path().join("fake-helper.sh");
+    std::fs::write(
+        &helper,
+        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"call\",\"name\":\"main\"}' '{\"type\":\"error\",\"message\":\"boom\",\"error_kind\":\"panic\"}'\nexit 0\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&helper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&helper, perms).unwrap();
+    }
 
     let source_path = test_programs_dir().join("flow_test.cdc");
-    run_tracer_on_file(&source_path, &out_dir);
+    let out_dir = tmp_dir.path().join("traces");
+    let output = Command::new(env!("CARGO_BIN_EXE_codetracer-flow-recorder"))
+        .env("CADENCE_HELPER_BIN", &helper)
+        .args(["record"])
+        .arg(&source_path)
+        .args(["--out-dir"])
+        .arg(&out_dir)
+        .output()
+        .expect("failed to run");
 
-    assert_valid_ct_file(&out_dir);
+    assert!(
+        !output.status.success(),
+        "recorder must fail when the helper emits an error event and exits 0; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
